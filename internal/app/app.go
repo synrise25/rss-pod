@@ -18,6 +18,7 @@ import (
 	"github.com/synrise25/rss-pod/internal/httpapi"
 	"github.com/synrise25/rss-pod/internal/jobs"
 	"github.com/synrise25/rss-pod/internal/storage"
+	"github.com/synrise25/rss-pod/internal/telegram"
 )
 
 func Migrate(ctx context.Context, cfg *config.Config) error {
@@ -48,18 +49,13 @@ func Worker(ctx context.Context, cfg *config.Config, queueNames []string) error 
 		return err
 	}
 	defer pool.Close()
-	client, err := newRiverClient(cfg, pool, queueNames)
+	_, stop, err := startWorkers(ctx, cfg, pool, queueNames)
 	if err != nil {
 		return err
 	}
-	if err := client.Start(ctx); err != nil {
-		return fmt.Errorf("start River worker: %w", err)
-	}
 	slog.Info("worker started", "queues", queueNames)
 	<-ctx.Done()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return client.Stop(stopCtx)
+	return stop()
 }
 
 func Run(ctx context.Context, cfg *config.Config) error {
@@ -68,23 +64,41 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer pool.Close()
-	queueNames := configuredQueues(cfg)
-	client, err := newRiverClient(cfg, pool, queueNames)
+	client, stop, err := startWorkers(ctx, cfg, pool, configuredQueues(cfg))
 	if err != nil {
 		return err
 	}
-	if err := client.Start(ctx); err != nil {
-		return fmt.Errorf("start River worker: %w", err)
-	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := client.Stop(stopCtx); err != nil {
+		if err := stop(); err != nil {
 			slog.Error("stop River worker", "error", err)
 		}
 	}()
 
 	return httpapi.New(cfg, pool, client).Run(ctx)
+}
+
+func startWorkers(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, queues []string) (*river.Client[pgx.Tx], func() error, error) {
+	client, err := newRiverClient(cfg, pool, queues)
+	if err != nil {
+		return nil, nil, err
+	}
+	stopAlerts := func() {}
+	if len(queues) > 0 && cfg.Notifications.Telegram.Enabled {
+		stopAlerts, err = telegram.Subscribe(client, cfg, pool)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := client.Start(ctx); err != nil {
+		stopAlerts()
+		return nil, nil, fmt.Errorf("start River worker: %w", err)
+	}
+	return client, func() error {
+		defer stopAlerts()
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return client.Stop(stopCtx)
+	}, nil
 }
 
 func newRiverClient(cfg *config.Config, pool *pgxpool.Pool, queueNames []string) (*river.Client[pgx.Tx], error) {
@@ -127,6 +141,9 @@ func newRiverClient(cfg *config.Config, pool *pgxpool.Pool, queueNames []string)
 		FetchPollInterval: fetchPollInterval,
 	}
 	if len(queueNames) > 0 {
+		if cfg.Notifications.Telegram.Enabled {
+			riverConfig.Hooks = append(riverConfig.Hooks, river.HookWorkEndFunc(jobs.MarkPermanentFailure))
+		}
 		riverConfig.Queues = make(map[string]river.QueueConfig, len(queueNames))
 		for _, name := range queueNames {
 			queue, ok := cfg.Runtime.Jobs.Queues[name]

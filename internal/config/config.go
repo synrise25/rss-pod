@@ -35,6 +35,7 @@ type Config struct {
 	Admin            AdminConfig                `yaml:"-" json:"-"`
 	Version          int                        `yaml:"version"`
 	Runtime          RuntimeConfig              `yaml:"runtime"`
+	Notifications    NotificationsConfig        `yaml:"notifications" json:"-"`
 	Services         ServicesConfig             `yaml:"services"`
 	DialogueProfiles map[string]DialogueProfile `yaml:"dialogue_profiles"`
 	Defaults         DefaultsConfig             `yaml:"defaults"`
@@ -449,7 +450,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if err := resolveEnvironment(&document); err != nil {
+	if err := resolveEnvironment(&document, ""); err != nil {
 		return nil, err
 	}
 
@@ -464,7 +465,7 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-func resolveEnvironment(node *yaml.Node) error {
+func resolveEnvironment(node *yaml.Node, field string) error {
 	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && strings.HasPrefix(node.Value, "env://") {
 		name := strings.TrimPrefix(node.Value, "env://")
 		if name == "" {
@@ -472,12 +473,22 @@ func resolveEnvironment(node *yaml.Node) error {
 		}
 		value, ok := os.LookupEnv(name)
 		if !ok {
-			return fmt.Errorf("environment variable %s is not set", name)
+			switch field {
+			case "notifications.telegram.bot_token", "notifications.telegram.chat_id", "notifications.telegram.proxy":
+				// Validate required credentials only when alerts are enabled.
+				// An unset optional proxy is equivalent to an empty one.
+			default:
+				return fmt.Errorf("environment variable %s is not set", name)
+			}
 		}
 		node.Value = value
 	}
-	for _, child := range node.Content {
-		if err := resolveEnvironment(child); err != nil {
+	for i, child := range node.Content {
+		childField := field
+		if node.Kind == yaml.MappingNode && i%2 == 1 {
+			childField = strings.TrimPrefix(field+"."+node.Content[i-1].Value, ".")
+		}
+		if err := resolveEnvironment(child, childField); err != nil {
 			return err
 		}
 	}
@@ -486,6 +497,9 @@ func resolveEnvironment(node *yaml.Node) error {
 
 func (c *Config) Validate() error {
 	if err := c.Admin.Validate(); err != nil {
+		return err
+	}
+	if err := c.Notifications.Telegram.Validate(); err != nil {
 		return err
 	}
 	if c.Version != CurrentVersion {
