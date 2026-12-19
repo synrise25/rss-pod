@@ -191,12 +191,12 @@ Jev 需填写 `.env` 中的 `JEV_*` 连接参数，跳过概率达到 `jev.skip_
 
 ### Telegram 任务失败告警
 
-在 `.env` 中填写 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`，确保机器人能向目标聊天发送消息。
-按 [配置示例](config.example.yaml) 将 `notifications.telegram.enabled` 设为 `true`，重启进程或重新创建容器。
+告警默认关闭。在 `.env` 中填写 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`，确保机器人能向目标聊天发送消息。
+按[配置示例](config.example.yaml)将 `notifications.telegram.enabled` 设为 `true`，重启进程或重新创建容器。
 可用 `TELEGRAM_PROXY` 单独指定代理，省略或留空时直连，忽略系统代理。
 
-`run` 和 `worker` 在任务耗尽重试或遇到不可重试的错误时发送告警，短时间内的同类失败会合并。
-消息包含来源、任务编号、错误摘要及可用的节目标题或计划时间。自动重试期间、人工取消和正常跳过时不通知。
+`run` 和 `worker` 在任务耗尽重试或遇到不可重试的错误时发送告警。每个进程会合并短时间内的同类失败。
+消息包含任务编号、错误摘要及可用的来源、节目标题或计划时间。自动重试期间、人工取消和正常跳过时不通知。
 告警在进程内异步发送，服务停机、任务未创建或消息投递失败时可能收不到通知。
 
 ### 播放器通知
