@@ -71,6 +71,19 @@ runtime:
     # 单次 S3/MinIO 上传或下载的时限；River job 使用更长的总时限。
     timeout: 2m
 
+notifications:
+  telegram:
+    # Optional failure alerts from run and worker. Disabled by default.
+    # 可选的任务失败告警，由 run 和 worker 发送，默认关闭。
+    enabled: false
+    # Bot token and destination chat ID are required only when enabled.
+    # 启用时需提供机器人令牌和接收消息的聊天 ID。
+    bot_token: env://TELEGRAM_BOT_TOKEN
+    chat_id: env://TELEGRAM_CHAT_ID
+    # Optional HTTP, HTTPS, SOCKS5 or SOCKS5H proxy URL. Omit or leave empty to connect directly, ignoring system proxies.
+    # 可选 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址。省略或留空时直连，不使用系统代理。
+    proxy: env://TELEGRAM_PROXY
+
 # Service configuration describes external connections only; built-in content strategies are not registered here.
 # 服务配置只描述外部连接；内置内容策略不在这里重复注册。
 services:

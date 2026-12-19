@@ -220,6 +220,26 @@ reaches `jev.skip_threshold`, which defaults to `0.7`. For long content, configu
 a fallback LLM with enough input capacity. Pin Jev model versions to avoid
 reusing cached decisions after a floating alias changes.
 
+### Telegram alerts for failed jobs
+
+Alerts are off by default. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
+`.env` and make sure the bot can post to the destination chat. In `config.yaml`,
+set `notifications.telegram.enabled` to `true`, then restart the process or
+recreate the container. See [`config.example.yaml`](config.example.yaml) for the
+full settings. To use a dedicated proxy, set `TELEGRAM_PROXY`.
+Omit it or leave it empty to connect directly and ignore system proxies.
+
+`run` and `worker` send alerts when a job exhausts its retries or encounters a
+permanent error. Each process groups similar failures that occur close together.
+Messages include the job ID, an error summary, and the source, episode title or
+scheduled time when available. Retries in progress, manual cancellations and
+skipped episodes stay quiet.
+
+Alerts only cover failures reported by workers. River can discard a stuck job
+in the background without notifying a worker. Those jobs and jobs that were
+never created do not trigger alerts. Delivery is asynchronous and best effort.
+An outage, a full notification queue or a delivery error can cause missed alerts.
+
 ### Player notice
 
 Copy `notice.example.md` to `notice.md` and set
