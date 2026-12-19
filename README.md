@@ -233,8 +233,12 @@ Omit it or leave it empty to connect directly and ignore system proxies.
 permanent error. Each process groups similar failures that occur close together.
 Messages include the job ID, an error summary, and the source, episode title or
 scheduled time when available. Retries in progress, manual cancellations and
-skipped episodes stay quiet. Delivery is asynchronous and best effort. If the
-service is down, a job is never created or delivery fails, you may miss an alert.
+skipped episodes stay quiet.
+
+Alerts only cover failures reported by workers. River can discard a stuck job
+in the background without notifying a worker. Those jobs and jobs that were
+never created do not trigger alerts. Delivery is asynchronous and best effort.
+An outage, a full notification queue or a delivery error can cause missed alerts.
 
 ### Player notice
 

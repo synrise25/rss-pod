@@ -134,6 +134,42 @@ func TestBotRetryAndRedaction(t *testing.T) {
 	}
 }
 
+func TestBotRespectsCooldownAcrossMessages(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		body       string
+		rejections int
+		elapsed    time.Duration
+	}{
+		{"last attempt", `{"parameters":{"retry_after":4}}`, 3, 12 * time.Second},
+		{"send timed out", `{"parameters":{"retry_after":45}}`, 1, 45 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, err := newBot(config.TelegramConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var calls int
+				b.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls <= test.rejections {
+						return reply(429, test.body), nil
+					}
+					return reply(200, `{"ok":true}`), nil
+				})
+				start := time.Now()
+				if err := b.send(t.Context(), "first"); err == nil || calls != test.rejections {
+					t.Fatalf("first send: calls=%d err=%v", calls, err)
+				}
+				if err := b.send(t.Context(), "second"); err != nil || time.Since(start) != test.elapsed {
+					t.Fatalf("second send: elapsed=%v err=%v", time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
 func TestBotCancelBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

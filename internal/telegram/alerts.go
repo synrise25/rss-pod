@@ -27,7 +27,7 @@ type notifier struct {
 }
 
 // Subscribe before starting workers, then stop after River to flush pending
-// failures. Slow requests only occupy the subscriber, never a worker.
+// failures. Slow requests only occupy the sender, never a worker.
 func Subscribe(client *river.Client[pgx.Tx], cfg *config.Config, pool *pgxpool.Pool) (func(), error) {
 	b, err := newBot(cfg.Notifications.Telegram)
 	if err != nil {
@@ -60,15 +60,44 @@ func (n *notifier) subscribe(client *river.Client[pgx.Tx]) func() {
 }
 
 func (n *notifier) run(ctx context.Context, events <-chan *river.Event) {
+	// Keep draining River's lossy subscription even while Telegram is slow.
+	batches := make(chan []*rivertype.JobRow, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for batch := range batches {
+			n.flush(ctx, batch)
+		}
+	}()
+	defer func() {
+		close(batches)
+		<-done
+	}()
+
 	var batch []*rivertype.JobRow
 	var deadline <-chan time.Time
+	enqueue := func() {
+		if len(batch) == 0 {
+			return
+		}
+		select {
+		case batches <- batch:
+		default:
+			ids := make([]int64, len(batch))
+			for i, job := range batch {
+				ids[i] = job.ID
+			}
+			slog.Warn("Telegram alert queue full", "dropped_job_ids", ids)
+		}
+		batch, deadline = nil, nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case event, ok := <-events:
 			if !ok {
-				n.flush(ctx, batch)
+				enqueue()
 				return
 			}
 			if !jobs.IsTerminalFailure(event) {
@@ -83,8 +112,7 @@ func (n *notifier) run(ctx context.Context, events <-chan *river.Event) {
 			}
 		case <-deadline:
 		}
-		n.flush(ctx, batch)
-		batch, deadline = nil, nil
+		enqueue()
 	}
 }
 

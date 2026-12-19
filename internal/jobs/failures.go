@@ -32,12 +32,19 @@ func IsTerminalFailure(event *river.Event) bool {
 	case river.EventKindJobFailed:
 		return job.State == rivertype.JobStateDiscarded
 	case river.EventKindJobCancelled:
-		// Manual cancellations and attempts superseded by a new job are quiet.
+		// River can replace the worker error with a remote cancellation after
+		// the work-end hook has marked this attempt.
+		if job.State != rivertype.JobStateCancelled || job.Attempt <= 0 || len(job.Errors) == 0 {
+			return false
+		}
+		last := job.Errors[len(job.Errors)-1]
+		if last.Attempt != job.Attempt || last.Error == river.ErrJobCancelledRemotely.Error() {
+			return false
+		}
 		var meta struct {
 			PermanentAttempt int `json:"rsspod_permanent_attempt"`
 		}
-		return job.State == rivertype.JobStateCancelled && job.Attempt > 0 &&
-			json.Unmarshal(job.Metadata, &meta) == nil && meta.PermanentAttempt == job.Attempt
+		return json.Unmarshal(job.Metadata, &meta) == nil && meta.PermanentAttempt == job.Attempt
 	}
 	return false
 }

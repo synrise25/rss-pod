@@ -70,6 +70,34 @@ func TestTelegramDoesNotRelaxOtherEnvironmentReferences(t *testing.T) {
 	}
 }
 
+func TestTelegramProxySharedWithService(t *testing.T) {
+	for _, test := range []struct{ name, telegram, service string }{
+		{"scalar", "{proxy: &shared env://RSSPOD_SHARED_PROXY}", "proxy: *shared"},
+		{"merge", "&shared {proxy: env://RSSPOD_SHARED_PROXY}", "<<: *shared"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			data := "notifications:\n  telegram: " + test.telegram + "\n" +
+				strings.Replace(minimalConfig, `proxy: ""`, test.service, 1)
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "RSSPOD_SHARED_PROXY") {
+				t.Fatalf("missing shared proxy should fail: %v", err)
+			}
+			const proxy = "http://localhost:1080"
+			t.Setenv("RSSPOD_SHARED_PROXY", proxy)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Notifications.Telegram.Proxy != proxy || cfg.Services.LLM["one"].Proxy != proxy {
+				t.Fatal("expected both services to use the shared proxy")
+			}
+		})
+	}
+}
+
 func TestTelegramProxyValidation(t *testing.T) {
 	for _, value := range []string{"", "  ", "http://localhost:1234", " https://user:pass@proxy.example.com ", "socks5://localhost:1080", "socks5h://[::1]:1080"} {
 		if _, err := (TelegramConfig{Proxy: value}).ProxyURL(); err != nil {

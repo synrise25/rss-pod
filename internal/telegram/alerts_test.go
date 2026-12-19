@@ -41,7 +41,7 @@ func TestOnlyTerminalFailuresAreGroupedAndSent(t *testing.T) {
 			events <- &river.Event{Kind: kind, Job: &rivertype.JobRow{
 				ID: id, Kind: "generate_tts", State: state, Attempt: 3, MaxAttempts: 5,
 				Metadata: []byte(meta), EncodedArgs: []byte(args),
-				Errors: []rivertype.AttemptError{{Error: "HTTP 400"}, {Error: "Edge TTS: timeout at https://private.invalid/secret"}},
+				Errors: []rivertype.AttemptError{{Attempt: 2, Error: "HTTP 400"}, {Attempt: 3, Error: "Edge TTS: timeout at https://private.invalid/secret"}},
 			}}
 		}
 		const args = `{"source_id":"test"}`
@@ -77,6 +77,43 @@ func TestOnlyTerminalFailuresAreGroupedAndSent(t *testing.T) {
 		synctest.Wait()
 		if len(messages) != 1 || !strings.Contains(<-messages, "#9") {
 			t.Fatal("closing the subscription must flush even an unenriched job")
+		}
+	})
+}
+
+func TestSlowSendDoesNotBlockRiverEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		messages := make(chan string, 2)
+		b := captureBot(t, messages)
+		transport := b.client.Transport
+		release := make(chan struct{})
+		b.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-release
+			return transport.RoundTrip(r)
+		})
+		n := notifier{bot: b, cfg: &config.Config{}}
+		events := make(chan *river.Event, 32)
+		go n.run(t.Context(), events)
+		emit := func(id int64, state rivertype.JobState) {
+			events <- &river.Event{Kind: river.EventKindJobFailed, Job: &rivertype.JobRow{ID: id, State: state}}
+		}
+		emit(1, rivertype.JobStateDiscarded)
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		for range 30 {
+			emit(2, rivertype.JobStateRetryable)
+		}
+		emit(3, rivertype.JobStateDiscarded)
+		synctest.Wait()
+		if len(events) != 0 {
+			t.Error("events not drained during a slow send")
+		}
+		close(events)
+		close(release)
+		synctest.Wait()
+		if len(messages) != 2 || !strings.Contains(<-messages, "#1") || !strings.Contains(<-messages, "#3") {
+			t.Fatal("expected both terminal failures in order")
 		}
 	})
 }

@@ -19,6 +19,7 @@ type bot struct {
 	client   *http.Client
 	endpoint string
 	chatID   string
+	retryAt  time.Time // Shared across messages by the single sender.
 }
 
 func newBot(cfg config.TelegramConfig) (*bot, error) {
@@ -55,15 +56,21 @@ func (b *bot) send(ctx context.Context, text string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	var delay time.Duration
 	for attempt := 1; ; attempt++ {
-		delay, err := b.post(ctx, payload, time.Duration(attempt)*time.Second)
-		if err == nil || delay == 0 || attempt == 3 {
+		if wait := max(delay, time.Until(b.retryAt)); wait > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
+		delay, err = b.post(ctx, payload, time.Duration(attempt)*time.Second)
+		if err == nil || delay == 0 || attempt == 3 {
+			return err
 		}
 	}
 }
@@ -85,7 +92,7 @@ func (b *bot) post(ctx context.Context, payload []byte, delay time.Duration) (ti
 		OK         bool `json:"ok"`
 		ErrorCode  int  `json:"error_code"`
 		Parameters struct {
-			RetryAfter int `json:"retry_after"`
+			RetryAfter int32 `json:"retry_after"`
 		} `json:"parameters"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result)
@@ -102,7 +109,8 @@ func (b *bot) post(ctx context.Context, payload []byte, delay time.Duration) (ti
 	switch {
 	case code == http.StatusTooManyRequests:
 		if seconds := result.Parameters.RetryAfter; seconds > 0 {
-			delay = time.Duration(min(seconds, 30)) * time.Second
+			delay = time.Duration(seconds) * time.Second
+			b.retryAt = time.Now().Add(delay)
 		}
 	case code < 500:
 		delay = 0

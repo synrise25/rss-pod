@@ -450,7 +450,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if err := resolveEnvironment(&document, ""); err != nil {
+	if err := resolveEnvironment(&document); err != nil {
 		return nil, err
 	}
 
@@ -465,32 +465,49 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-func resolveEnvironment(node *yaml.Node, field string) error {
-	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && strings.HasPrefix(node.Value, "env://") {
-		name := strings.TrimPrefix(node.Value, "env://")
-		if name == "" {
-			return errors.New("invalid empty env reference")
+func resolveEnvironment(root *yaml.Node) error {
+	// Defer substitution until aliases have been checked. An optional Telegram
+	// setting can also be referenced by a service that requires the variable.
+	values := make(map[*yaml.Node]string)
+	checkedAliases := make(map[*yaml.Node]bool)
+	var visit func(*yaml.Node, string) error
+	visit = func(node *yaml.Node, field string) error {
+		optional := field == "notifications.telegram.bot_token" ||
+			field == "notifications.telegram.chat_id" || field == "notifications.telegram.proxy"
+		if node.Kind == yaml.AliasNode {
+			if optional || checkedAliases[node.Alias] {
+				return nil
+			}
+			checkedAliases[node.Alias] = true
+			node = node.Alias
 		}
-		value, ok := os.LookupEnv(name)
-		if !ok {
-			switch field {
-			case "notifications.telegram.bot_token", "notifications.telegram.chat_id", "notifications.telegram.proxy":
-				// Validate required credentials only when alerts are enabled.
-				// An unset optional proxy is equivalent to an empty one.
-			default:
+		if node.Kind == yaml.ScalarNode && node.Tag == "!!str" && strings.HasPrefix(node.Value, "env://") {
+			name := strings.TrimPrefix(node.Value, "env://")
+			if name == "" {
+				return errors.New("invalid empty env reference")
+			}
+			value, ok := os.LookupEnv(name)
+			if !ok && !optional {
 				return fmt.Errorf("environment variable %s is not set", name)
 			}
+			values[node] = value
 		}
-		node.Value = value
+		for i, child := range node.Content {
+			childField := field
+			if node.Kind == yaml.MappingNode && i%2 == 1 {
+				childField = strings.TrimPrefix(field+"."+node.Content[i-1].Value, ".")
+			}
+			if err := visit(child, childField); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	for i, child := range node.Content {
-		childField := field
-		if node.Kind == yaml.MappingNode && i%2 == 1 {
-			childField = strings.TrimPrefix(field+"."+node.Content[i-1].Value, ".")
-		}
-		if err := resolveEnvironment(child, childField); err != nil {
-			return err
-		}
+	if err := visit(root, ""); err != nil {
+		return err
+	}
+	for node, value := range values {
+		node.Value = value
 	}
 	return nil
 }
