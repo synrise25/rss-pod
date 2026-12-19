@@ -139,7 +139,7 @@ func (n *notifier) flush(ctx context.Context, batch []*rivertype.JobRow) {
 		}
 		a := n.describe(lookupCtx, job)
 		idx := slices.IndexFunc(groups, func(g alert) bool { return g.groupKey == a.groupKey })
-		if idx < 0 || a.sourceID == "" {
+		if idx < 0 {
 			groups = append(groups, a)
 		} else if !slices.Contains(groups[idx].ids, job.ID) {
 			groups[idx].ids = append(groups[idx].ids, job.ID)

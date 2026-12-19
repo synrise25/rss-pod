@@ -24,6 +24,7 @@ func TestLoadTelegram(t *testing.T) {
 		{"omitted proxy", "enabled: true\n    bot_token: env://TEST_TOKEN\n    chat_id: -100123", "", ""},
 		{"blank proxy", "enabled: true\n    bot_token: env://TEST_TOKEN\n    chat_id: env://TEST_CHAT\n    proxy: '  '", "", ""},
 		{"unset proxy", "enabled: true\n    bot_token: env://TEST_TOKEN\n    chat_id: env://TEST_CHAT\n    proxy: env://RSSPOD_UNUSED_PROXY", "", ""},
+		{"merged proxy", "enabled: true\n    bot_token: env://TEST_TOKEN\n    chat_id: env://TEST_CHAT\n    <<: {proxy: 'env://RSSPOD_UNUSED_PROXY'}", "", ""},
 		{"with proxy", "enabled: true\n    bot_token: env://TEST_TOKEN\n    chat_id: env://TEST_CHAT\n    proxy: env://TEST_PROXY", "", os.Getenv("TEST_PROXY")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -74,6 +75,7 @@ func TestTelegramProxySharedWithService(t *testing.T) {
 	for _, test := range []struct{ name, telegram, service string }{
 		{"scalar", "{proxy: &shared env://RSSPOD_SHARED_PROXY}", "proxy: *shared"},
 		{"merge", "&shared {proxy: env://RSSPOD_SHARED_PROXY}", "<<: *shared"},
+		{"merged and reused", "{<<: [&shared {proxy: env://RSSPOD_SHARED_PROXY}, *shared]}", "<<: *shared"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")

@@ -142,7 +142,7 @@ func TestBotRespectsCooldownAcrossMessages(t *testing.T) {
 		elapsed    time.Duration
 	}{
 		{"last attempt", `{"parameters":{"retry_after":4}}`, 3, 12 * time.Second},
-		{"send timed out", `{"parameters":{"retry_after":45}}`, 1, 45 * time.Second},
+		{"send timed out", `{"parameters":{"retry_after":90}}`, 1, 90 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

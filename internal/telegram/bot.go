@@ -54,25 +54,31 @@ func (b *bot) send(ctx context.Context, text string) error {
 	if err != nil {
 		return err
 	}
+	// A previous message's cooldown must not consume this one's send budget.
+	if err := waitForRetry(ctx, time.Until(b.retryAt)); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var delay time.Duration
 	for attempt := 1; ; attempt++ {
-		if wait := max(delay, time.Until(b.retryAt)); wait > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		delay, err = b.post(ctx, payload, time.Duration(attempt)*time.Second)
+		delay, err := b.post(ctx, payload, time.Duration(attempt)*time.Second)
 		if err == nil || delay == 0 || attempt == 3 {
 			return err
 		}
+		if err := waitForRetry(ctx, delay); err != nil {
+			return err
+		}
 	}
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+	}
+	return ctx.Err()
 }
 
 // Never propagate the request URL (it contains the token), proxy errors, or

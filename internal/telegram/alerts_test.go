@@ -73,10 +73,11 @@ func TestOnlyTerminalFailuresAreGroupedAndSent(t *testing.T) {
 			t.Fatalf("unexpected messages: %s %s", first, second)
 		}
 		emit(9, river.EventKindJobFailed, rivertype.JobStateDiscarded, "", "invalid args")
+		emit(10, river.EventKindJobFailed, rivertype.JobStateDiscarded, "", "{}")
 		close(events)
 		synctest.Wait()
-		if len(messages) != 1 || !strings.Contains(<-messages, "#9") {
-			t.Fatal("closing the subscription must flush even an unenriched job")
+		if len(messages) != 1 || !strings.Contains(<-messages, "#9、#10") {
+			t.Fatal("closing the subscription must group and flush failures without source details")
 		}
 	})
 }
