@@ -1,9 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const vm = require('node:vm');
+const { Playback } = require('../playback.js');
+const { updateProgress } = require('../player-view.js');
 
-const source = readFileSync(require('node:path').join(__dirname, '../app.js'), 'utf8');
 function fixture() {
   const created = [];
   const requests = [];
@@ -19,14 +18,16 @@ function fixture() {
       this.loads = 0;
       created.push(this);
     }
+    play() { this.paused = false; }
+    pause() { this.paused = true; }
+    removeAttribute(name) { delete this[name]; }
     load() { this.loads++; this.paused = true; this.currentTime = 0; }
   }
   const audio = new Audio();
   audio.paused = false;
   audio.id = 'audio';
   const queue = ['a', 'b', 'c'].map(id => ({ id, audioURL: `https://media.example/${id}.mp3` }));
-  const context = vm.createContext({
-    Audio, AbortController, nextAudio: null, activeAudioObjectURL: null, audioEvents: null,
+  const browser = {
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, signal: options.signal, resolve, reject })),
     URL: {
       createObjectURL(blob) {
@@ -36,31 +37,28 @@ function fixture() {
       },
       revokeObjectURL(url) { revoked.push(url); },
     },
-    isAdminPage: false, adminCSRF: '',
-    state: { currentEpisodeID: 'a', speed: 1.5 },
-    elements: { audio, nowPlayingTitle: {}, nowPlayingSource: {}, playToggle: {}, progress: { style: { setProperty() {} } }, elapsedTime: {}, remainingTime: {} },
-    document: {}, visibleEpisodes: () => queue, sourceName: () => 'Source',
-    clearMediaSessionPosition() {}, applyPlaybackRate() {}, updateMediaSession() {},
-    renderEpisodeList() {}, scrollCurrentEpisodeIntoView() {}, safePlay() {},
-    renderPlaybackState() {}, moveInQueue() {}, updateProgress() {},
-    updateMediaSessionPosition() {}, persistResumeState() {},
+  };
+  const elements = { audio, progress: { style: { setProperty() {} } }, elapsedTime: {}, remainingTime: {} };
+  const saved = [];
+  const player = new Playback(audio, {
+    browser, onProgress: () => updateProgress(elements), saveResume: value => saved.push(value),
   });
-  for (const name of ['selectEpisode', 'bindAudioEvents', 'clearNextAudio', 'updateNextAudio', 'downloadNextAudio', 'isAudioFullyBuffered', 'updateProgress', 'formatDuration']) {
-    const match = source.match(new RegExp(`(?:async )?function ${name}\\(`));
-    const rest = source.slice(match.index);
-    vm.runInContext(rest.slice(0, rest.indexOf('\n}\n') + 3), context);
-  }
+  player.setSpeed(1.5);
+  player.setQueue(queue);
+  player.selectEpisode(queue[0]);
+  audio.loads = 0;
+  audio.paused = false;
   async function complete() {
-    const preload = context.nextAudio;
+    const download = player.updateNextAudio();
     requests.at(-1).resolve({ ok: true, blob: async () => new Blob(['MP3 data'], { type: 'audio/mpeg' }) });
-    await preload.promise;
-    return preload;
+    await download;
+    return player.nextAudio;
   }
-  return { context, audio, queue, created, requests, objectURLs, revoked, complete };
+  return { player, elements, saved, audio, queue, created, requests, objectURLs, revoked, complete };
 }
 
 test('waits for a full continuous buffer and active playback', () => {
-  const { context: c, audio, requests } = fixture();
+  const { player: c, audio, requests } = fixture();
   audio.buffered.end = () => 20;
   c.updateNextAudio();
   assert.equal(requests.length, 0);
@@ -74,14 +72,13 @@ test('waits for a full continuous buffer and active playback', () => {
   assert.equal(requests.length, 0);
   audio.paused = false;
   c.updateNextAudio();
-  assert.equal(c.nextAudio.episodeID, 'b');
+  assert.equal(c.nextAudio.episode.id, 'b');
   c.updateNextAudio();
   assert.equal(requests.length, 1);
 });
 
 test('preloading downloads bytes without creating another media session', async () => {
   const f = fixture();
-  f.context.updateNextAudio();
   const preload = await f.complete();
   assert.equal(f.requests[0].url, f.queue[1].audioURL);
   assert.equal(f.requests[0].signal, preload.controller.signal);
@@ -92,12 +89,11 @@ test('preloading downloads bytes without creating another media session', async 
 });
 
 test('next playback uses the downloaded file on the same audio element', async () => {
-  const { context: c, audio, queue, created, revoked, complete } = fixture();
-  c.updateNextAudio();
+  const { player: c, elements, audio, queue, created, revoked, complete } = fixture();
   const cached = await complete();
   const cachedURL = cached.objectURL;
   c.selectEpisode(queue[1], { autoplay: true });
-  assert.equal(c.elements.audio, audio);
+  assert.equal(c.audio, audio);
   assert.equal(created.length, 1);
   assert.equal(audio.src, cachedURL);
   assert.equal(audio.loads, 1);
@@ -105,18 +101,18 @@ test('next playback uses the downloaded file on the same audio element', async (
   assert.equal(c.activeAudioObjectURL, cachedURL);
   assert.equal(c.nextAudio, null);
   assert.deepEqual(revoked, []);
-  assert.equal(c.elements.progress.value, '0');
-  assert.equal(c.elements.elapsedTime.textContent, '0:00');
-  assert.equal(c.elements.remainingTime.textContent, '-0:30');
+  assert.equal(elements.progress.value, '0');
+  assert.equal(elements.elapsedTime.textContent, '0:00');
+  assert.equal(elements.remainingTime.textContent, '-0:30');
 });
 
 test('selection during an unfinished download immediately uses the original URL', () => {
-  const { context: c, audio, queue, requests } = fixture();
+  const { player: c, audio, queue, requests } = fixture();
   let plays = 0;
-  c.safePlay = () => plays++;
+  c.play = () => plays++;
   c.updateNextAudio();
   c.selectEpisode(queue[1], { autoplay: true });
-  assert.equal(c.elements.audio, audio);
+  assert.equal(c.audio, audio);
   assert.equal(audio.src, queue[1].audioURL);
   assert.equal(requests[0].signal.aborted, true);
   assert.equal(c.nextAudio, null);
@@ -124,14 +120,13 @@ test('selection during an unfinished download immediately uses the original URL'
 });
 
 test('filter changes discard old downloads and select the actual next episode', async () => {
-  const { context: c, queue, requests, revoked, complete } = fixture();
-  c.updateNextAudio();
+  const { player: c, queue, requests, revoked, complete } = fixture();
   await complete();
   queue.splice(1, 1);
   c.updateNextAudio();
   assert.equal(requests[0].signal.aborted, true);
   assert.deepEqual(revoked, ['blob:audio-0']);
-  assert.equal(c.nextAudio.episodeID, 'c');
+  assert.equal(c.nextAudio.episode.id, 'c');
   queue.splice(0, 1);
   c.updateNextAudio();
   assert.equal(c.nextAudio, null);
@@ -139,10 +134,10 @@ test('filter changes discard old downloads and select the actual next episode', 
 });
 
 test('jumping to another episode cancels preloading', () => {
-  const { context: c, audio, queue, requests } = fixture();
+  const { player: c, audio, queue, requests } = fixture();
   c.updateNextAudio();
   c.selectEpisode(queue[2], { autoplay: true });
-  assert.equal(c.elements.audio, audio);
+  assert.equal(c.audio, audio);
   assert.equal(audio.src, queue[2].audioURL);
   assert.equal(requests[0].signal.aborted, true);
   assert.equal(c.nextAudio, null);
@@ -150,12 +145,12 @@ test('jumping to another episode cancels preloading', () => {
 
 test('failed, blocked and empty downloads fall back without repeatedly retrying', async () => {
   for (const failure of ['http', 'cors', 'empty']) {
-    const { context: c, audio, queue, requests, objectURLs } = fixture();
-    c.updateNextAudio();
-    const preload = c.nextAudio;
+    const { player: c, audio, queue, requests, objectURLs } = fixture();
+    const download = c.updateNextAudio();
     if (failure === 'cors') requests[0].reject(new TypeError('CORS blocked'));
     else requests[0].resolve({ ok: failure !== 'http', blob: async () => new Blob([]) });
-    await preload.promise;
+    await download;
+    audio.dispatchEvent(new Event('waiting'));
     c.updateNextAudio();
     assert.equal(requests.length, 1);
     assert.equal(objectURLs.length, 0);
@@ -165,45 +160,45 @@ test('failed, blocked and empty downloads fall back without repeatedly retrying'
 });
 
 test('end of queue and logged-out admin do not prefetch', () => {
-  const { context: c, requests } = fixture();
-  c.state.currentEpisodeID = 'c';
+  const { player: c, requests } = fixture();
+  c.selectEpisode(c.queue[2]);
+  c.audio.paused = false;
   c.updateNextAudio();
   assert.equal(c.nextAudio, null);
-  c.state.currentEpisodeID = 'a';
-  c.isAdminPage = true;
+  c.selectEpisode(c.queue[0]);
+  c.reset();
+  c.audio.paused = false;
   c.updateNextAudio();
   assert.equal(c.nextAudio, null);
   assert.equal(requests.length, 0);
 });
 
 test('buffer events trigger downloading and waiting cancels unfinished downloads', () => {
-  const { context: c, audio, requests } = fixture();
-  c.bindAudioEvents();
+  const { player: c, audio, requests } = fixture();
   audio.dispatchEvent(new Event('progress'));
-  assert.equal(c.nextAudio.episodeID, 'b');
+  assert.equal(c.nextAudio.episode.id, 'b');
   audio.dispatchEvent(new Event('waiting'));
   assert.equal(c.nextAudio, null);
   assert.equal(requests[0].signal.aborted, true);
 });
 
 test('cancelled responses cannot create object URLs or overwrite a newer download', async () => {
-  const { context: c, audio, queue, requests, objectURLs } = fixture();
-  c.updateNextAudio();
-  const cancelled = c.nextAudio;
+  const { player: c, audio, queue, requests, objectURLs } = fixture();
+  const cancelled = c.updateNextAudio();
   c.selectEpisode(queue[1]);
   audio.paused = false;
   c.updateNextAudio();
   const current = c.nextAudio;
   requests[0].resolve({ ok: true, blob: async () => new Blob(['old download']) });
-  await cancelled.promise;
+  await cancelled;
   assert.equal(objectURLs.length, 0);
   assert.equal(c.nextAudio, current);
-  assert.equal(current.episodeID, 'c');
+  assert.equal(current.episode.id, 'c');
   assert.equal(current.controller.signal.aborted, false);
 });
 
 test('repeated selections keep only the current queue and resume handlers', () => {
-  const { context: c, audio, queue } = fixture();
+  const { player: c, audio, queue } = fixture();
   let advances = 0;
   c.moveInQueue = () => advances++;
   c.selectEpisode(queue[1], { resumeAt: 10 });
@@ -215,9 +210,7 @@ test('repeated selections keep only the current queue and resume handlers', () =
 });
 
 test('waiting keeps a completed next episode', async () => {
-  const { context: c, audio, complete } = fixture();
-  c.bindAudioEvents();
-  c.updateNextAudio();
+  const { player: c, audio, complete } = fixture();
   const cached = await complete();
   audio.dispatchEvent(new Event('waiting'));
   assert.equal(c.nextAudio, cached);
@@ -225,12 +218,10 @@ test('waiting keeps a completed next episode', async () => {
 });
 
 test('completed downloads are released after playback switches away', async () => {
-  const { context: c, audio, queue, revoked, complete } = fixture();
-  c.updateNextAudio();
+  const { player: c, audio, queue, revoked, complete } = fixture();
   await complete();
   c.selectEpisode(queue[1]);
   audio.paused = false;
-  c.updateNextAudio();
   await complete();
   c.clearNextAudio();
   assert.deepEqual(revoked, ['blob:audio-1']);
@@ -242,10 +233,9 @@ test('completed downloads are released after playback switches away', async () =
 });
 
 test('blocked Blob playback falls back once and preserves autoplay and resume', async () => {
-  const { context: c, audio, queue, revoked, complete } = fixture();
+  const { player: c, audio, queue, revoked, complete } = fixture();
   let plays = 0;
-  c.safePlay = () => plays++;
-  c.updateNextAudio();
+  c.play = () => plays++;
   await complete();
   c.selectEpisode(queue[1], { autoplay: true, resumeAt: 12 });
   audio.dispatchEvent(new Event('error'));
@@ -262,10 +252,9 @@ test('blocked Blob playback falls back once and preserves autoplay and resume', 
 });
 
 test('Blob fallback respects a pause requested after track selection', async () => {
-  const { context: c, audio, queue, complete } = fixture();
+  const { player: c, audio, queue, complete } = fixture();
   let plays = 0;
-  c.safePlay = () => plays++;
-  c.updateNextAudio();
+  c.play = () => plays++;
   await complete();
   c.selectEpisode(queue[1], { autoplay: true });
   audio.dispatchEvent(new Event('pause'));
@@ -276,14 +265,14 @@ test('Blob fallback respects a pause requested after track selection', async () 
 });
 
 test('Blob fallback respects a later play request and the current position', async () => {
-  const { context: c, audio, queue, complete } = fixture();
+  const { player: c, audio, queue, complete } = fixture();
   let plays = 0;
-  c.safePlay = () => plays++;
-  c.updateNextAudio();
+  c.play = () => plays++;
   await complete();
   c.selectEpisode(queue[1], { resumeAt: 10 });
   audio.dispatchEvent(new Event('loadedmetadata'));
   audio.currentTime = 17;
+  audio.paused = false;
   audio.dispatchEvent(new Event('play'));
   audio.dispatchEvent(new Event('error'));
   assert.equal(audio.src, queue[1].audioURL);
@@ -293,8 +282,7 @@ test('Blob fallback respects a later play request and the current position', asy
 });
 
 test('stale Blob errors cannot restore an old selection', async () => {
-  const { context: c, audio, queue, complete } = fixture();
-  c.updateNextAudio();
+  const { player: c, audio, queue, complete } = fixture();
   await complete();
   c.selectEpisode(queue[1]);
   c.selectEpisode(queue[2]);
@@ -304,8 +292,7 @@ test('stale Blob errors cannot restore an old selection', async () => {
 });
 
 test('Blob fallback preserves a seek to zero after the saved position was restored', async () => {
-  const { context: c, audio, queue, complete } = fixture();
-  c.updateNextAudio();
+  const { player: c, audio, queue, complete } = fixture();
   await complete();
   c.selectEpisode(queue[1], { resumeAt: 10 });
   audio.dispatchEvent(new Event('loadedmetadata'));
@@ -315,4 +302,26 @@ test('Blob fallback preserves a seek to zero after the saved position was restor
   assert.equal(audio.src, queue[1].audioURL);
   audio.dispatchEvent(new Event('loadedmetadata'));
   assert.equal(audio.currentTime, 0);
+});
+
+test('saving the same second in another episode replaces the resume point', () => {
+  const { player, audio, queue, saved } = fixture();
+  for (const episode of queue) {
+    player.selectEpisode(episode);
+    audio.dispatchEvent(new Event('timeupdate'));
+    audio.dispatchEvent(new Event('timeupdate'));
+  }
+  assert.deepEqual(saved, queue.map(episode => ({ episodeID: episode.id, currentTime: 0 })));
+});
+
+test('metadata restoration and logout cannot overwrite the saved resume point', () => {
+  const { player, audio, queue, saved } = fixture();
+  player.selectEpisode(queue[1], { resumeAt: 20 });
+  audio.dispatchEvent(new Event('timeupdate'));
+  assert.deepEqual(saved, []);
+  audio.dispatchEvent(new Event('loadedmetadata'));
+  audio.dispatchEvent(new Event('timeupdate'));
+  player.reset();
+  audio.dispatchEvent(new Event('timeupdate'));
+  assert.deepEqual(saved, [{ episodeID: 'b', currentTime: 20 }]);
 });

@@ -1,12 +1,12 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 type PollSourceArgs struct {
@@ -48,18 +49,17 @@ func (w *PollSourceWorker) Work(ctx context.Context, job *river.Job[PollSourceAr
 	}
 
 	if err := w.poll(ctx, job.Args); err != nil {
-		status := "retrying"
-		if job.Attempt >= job.MaxAttempts {
-			status = "failed"
-		}
-		_, updateErr := w.Pool.Exec(ctx, `
+		status := failureStatus(ctx, false, job.Attempt, job.MaxAttempts)
+		updateCtx, cancel := finalizeContext(ctx)
+		defer cancel()
+		_, updateErr := w.Pool.Exec(updateCtx, `
 			UPDATE source_runs
 			SET status = $2, error = $3,
 			    completed_at = CASE WHEN $2 = 'failed' THEN now() ELSE NULL END
-			WHERE id = $1
+			WHERE id = $1 AND status = 'running'
 		`, job.Args.RunID, status, err.Error())
 		if updateErr != nil {
-			return fmt.Errorf("%v; update run failure: %w", err, updateErr)
+			return fmt.Errorf("%w; update run failure: %w", err, updateErr)
 		}
 		return err
 	}
@@ -75,10 +75,8 @@ func (w *PollSourceWorker) poll(ctx context.Context, args PollSourceArgs) error 
 		return fmt.Errorf("source %q is disabled", args.SourceID)
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
 	parser := gofeed.NewParser()
-	parser.Client = &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	parser.Client = httpclient.Direct(30 * time.Second)
 	feed, err := parser.ParseURLWithContext(source.Feed.URL, ctx)
 	if err != nil {
 		return fmt.Errorf("fetch feed: %w", err)
@@ -110,12 +108,7 @@ func (w *PollSourceWorker) poll(ctx context.Context, args PollSourceArgs) error 
 	itemsExisting := 0
 	for _, item := range feed.Items[:limit] {
 		externalID := feedItemID(source.ID, item)
-		var publishedAt *time.Time
-		if item.PublishedParsed != nil {
-			publishedAt = item.PublishedParsed
-		} else if item.UpdatedParsed != nil {
-			publishedAt = item.UpdatedParsed
-		}
+		publishedAt := cmp.Or(item.PublishedParsed, item.UpdatedParsed)
 		var feedItemID int64
 		err = tx.QueryRow(ctx, `
 			INSERT INTO feed_items (
@@ -143,22 +136,20 @@ func (w *PollSourceWorker) poll(ctx context.Context, args PollSourceArgs) error 
 			return fmt.Errorf("store feed item: %w", err)
 		}
 
-		episodeID := uuid.New()
-		var insertedEpisodeID string
-		err = tx.QueryRow(ctx, `
+		episodeID := uuid.NewString()
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO episodes (id, source_id, feed_item_id, title, status, edition_date)
 			VALUES ($1, $2, $3, $4, 'queued', $5::date)
 			ON CONFLICT (feed_item_id) DO NOTHING
-			RETURNING id::text
-		`, episodeID, source.ID, feedItemID, item.Title, editionDate).Scan(&insertedEpisodeID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		`, episodeID, source.ID, feedItemID, item.Title, editionDate)
+		if err != nil {
 			return fmt.Errorf("create episode: %w", err)
 		}
-		if err == nil {
+		if tag.RowsAffected() > 0 {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO episode_dialogues (episode_id, profile_id, rate, volume, pitch)
 				VALUES ($1, $2, $3, $4, $5)
-			`, insertedEpisodeID, generation.DialogueProfile,
+			`, episodeID, generation.DialogueProfile,
 				dialogue.Rate, dialogue.Volume, dialogue.Pitch); err != nil {
 				return fmt.Errorf("store episode dialogue: %w", err)
 			}
@@ -174,17 +165,17 @@ func (w *PollSourceWorker) poll(ctx context.Context, args PollSourceArgs) error 
 				if _, err := tx.Exec(ctx, `
 					INSERT INTO episode_speakers (episode_id, position, speaker_id, name, role, tts_service, voice)
 					VALUES ($1, $2, $3, $4, $5, $6, $7)
-				`, insertedEpisodeID, position, speaker.ID, speaker.Name, speaker.Role, voice.Service, providerVoice); err != nil {
+				`, episodeID, position, speaker.ID, speaker.Name, speaker.Role, voice.Service, providerVoice); err != nil {
 					return fmt.Errorf("store episode speaker: %w", err)
 				}
 			}
-			inserted, err := w.River.InsertTx(ctx, tx, ResolveContentArgs{EpisodeID: insertedEpisodeID}, nil)
+			inserted, err := w.River.InsertTx(ctx, tx, ResolveContentArgs{EpisodeID: episodeID}, nil)
 			if err != nil {
 				return fmt.Errorf("enqueue content resolution: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `
 				UPDATE episodes SET active_job_id = $2 WHERE id = $1
-			`, insertedEpisodeID, inserted.Job.ID); err != nil {
+			`, episodeID, inserted.Job.ID); err != nil {
 				return fmt.Errorf("assign content resolution job: %w", err)
 			}
 		} else if args.ResumeIncomplete {

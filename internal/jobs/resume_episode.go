@@ -30,14 +30,15 @@ func ResumeEpisode(
 	episodeID string,
 	cfg *config.Config,
 ) (ResumedEpisode, error) {
-	var status, sourceID string
-	var documents, turns int
+	var status episodeStatus
+	var sourceID string
+	var hasDocuments, hasTurns bool
 	err := tx.QueryRow(ctx, `
 		SELECT e.status, e.source_id,
-		       (SELECT count(*) FROM documents d WHERE d.episode_id = e.id),
-		       (SELECT count(*) FROM script_turns t WHERE t.episode_id = e.id)
+		       EXISTS (SELECT 1 FROM documents d WHERE d.episode_id = e.id),
+		       EXISTS (SELECT 1 FROM script_turns t WHERE t.episode_id = e.id)
 		FROM episodes e WHERE e.id = $1 FOR UPDATE
-	`, episodeID).Scan(&status, &sourceID, &documents, &turns)
+	`, episodeID).Scan(&status, &sourceID, &hasDocuments, &hasTurns)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResumedEpisode{}, ErrEpisodeNotFound
 	}
@@ -62,8 +63,8 @@ func ResumeEpisode(
 	// incomplete states can resume from durable artifacts. Keep terminal and
 	// unknown states ineligible, including successful editorial skips.
 	switch status {
-	case "queued", "resolving_content", "content_ready", "screening_content",
-		"generating_script", "script_ready", "generating_tts", "composing",
+	case "queued", resolvingContent, "content_ready", screeningContent,
+		generatingScript, "script_ready", generatingTTS, composing,
 		"retrying", "failed":
 	default:
 		return ResumedEpisode{}, ErrEpisodeNotRetryable
@@ -71,14 +72,11 @@ func ResumeEpisode(
 
 	var args river.JobArgs
 	switch {
-	case documents == 0:
+	case !hasDocuments:
 		args = ResolveContentArgs{EpisodeID: episodeID}
-	case turns == 0:
-		args = GenerateScriptArgs{EpisodeID: episodeID}
+	case !hasTurns:
 		source, _ := cfg.Source(sourceID)
-		if cfg.EffectiveScreening(source).IsEnabled() {
-			args = ScreenContentArgs{EpisodeID: episodeID}
-		}
+		args = jobAfterContent(episodeID, cfg.EffectiveScreening(source))
 	default:
 		args = GenerateTTSArgs{EpisodeID: episodeID}
 	}

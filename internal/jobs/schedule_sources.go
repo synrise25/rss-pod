@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/robfig/cron/v3"
 
 	"github.com/synrise25/rss-pod/internal/config"
 )
@@ -111,13 +110,12 @@ func dueSourcePolls(cfg *config.Config, lastChecked, now time.Time) ([]scheduled
 	if earliest := now.Add(-sourceScheduleCatchUpWindow); lastChecked.Before(earliest) {
 		lastChecked = earliest
 	}
-	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 	var due []scheduledSourcePoll
 	for _, source := range cfg.Sources {
 		if !source.Enabled {
 			continue
 		}
-		schedule, err := parser.Parse(source.Schedule.Cron)
+		schedule, err := source.Schedule.Parse()
 		if err != nil {
 			return nil, fmt.Errorf("source %s cron: %w", source.ID, err)
 		}

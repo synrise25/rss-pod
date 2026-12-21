@@ -12,7 +12,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/jev"
 )
 
 const screeningPrompt = `你是播客选题筛选员。判断提供的资料是否明显缺乏可讲述或可讨论的素材，不适合生成播客对话。默认保留，只有证据充分时才跳过。
@@ -34,12 +36,12 @@ type screeningResult struct {
 }
 
 type screeningInput struct {
-	Chain           []string
-	JevInstructions string
-	SkipThreshold   float64
-	Hash            string
-	System          string
-	User            string
+	Chain         []string
+	JevQuestion   jev.Question
+	SkipThreshold float64
+	Hash          string
+	System        string
+	User          string
 }
 
 func makeScreeningInput(cfg *config.Config, source config.SourceConfig, documents []llmDocument) screeningInput {
@@ -63,28 +65,34 @@ func makeScreeningInput(cfg *config.Config, source config.SourceConfig, document
 		}
 		models = append(models, modelIdentity{ref, service.Type, service.BaseURL, service.Model})
 	}
-	jevInstructions := strings.Split(screeningPrompt, "只返回 JSON")[0] + jevScreeningQuestion
+	policy, _, _ := strings.Cut(screeningPrompt, "只返回 JSON")
+	jevInstructions := policy + jevScreeningQuestion
 	if screening.Instructions != nil {
 		jevInstructions += "\n补充选题要求：\n" + *screening.Instructions
 	}
+	question := jevQuestion(jevInstructions)
+	threshold := screening.Jev.Threshold()
 	data, _ := json.Marshal(struct {
 		System      string
 		User        string
 		Documents   []llmDocument
 		Models      []modelIdentity
-		JevQuestion map[string]any
+		JevQuestion jev.Question
 		Threshold   float64
-	}{system, user, documents, models, jevQuestion(jevInstructions), screening.Jev.Threshold()})
-	return screeningInput{Hash: fmt.Sprintf("%x", sha256.Sum256(data)), System: system, User: user, Chain: screening.Services, JevInstructions: jevInstructions, SkipThreshold: screening.Jev.Threshold()}
+	}{system, user, documents, models, question, threshold})
+	return screeningInput{
+		Hash: fmt.Sprintf("%x", sha256.Sum256(data)), System: system, User: user,
+		Chain: screening.Services, JevQuestion: question, SkipThreshold: threshold,
+	}
 }
 
-func loadScreening(ctx context.Context, pool *pgxpool.Pool, episodeID, hash string) (screeningResult, string, string, error) {
+func loadScreening(ctx context.Context, pool *pgxpool.Pool, episodeID, hash string) (screeningResult, error) {
 	var result screeningResult
-	var service, model string
-	err := pool.QueryRow(ctx, `SELECT decision, reason, llm_service, model, backend, service, skip_probability FROM episode_screenings
-  WHERE episode_id=$1 AND input_hash=$2`, episodeID, hash).Scan(&result.Decision, &result.Reason, &service, &model, &result.Backend, &result.Service, &result.SkipProbability)
-	result.Model = model
-	return result, service, model, err
+	err := pool.QueryRow(ctx, `
+		SELECT decision, reason, model, backend, service, skip_probability
+		FROM episode_screenings WHERE episode_id = $1 AND input_hash = $2
+	`, episodeID, hash).Scan(&result.Decision, &result.Reason, &result.Model, &result.Backend, &result.Service, &result.SkipProbability)
+	return result, err
 }
 
 func screenWithLLM(ctx context.Context, service config.LLMService, input screeningInput) (screeningResult, error) {
@@ -110,13 +118,7 @@ type ScreenContentWorker struct {
 }
 
 func (w *ScreenContentWorker) Work(ctx context.Context, job *river.Job[ScreenContentArgs]) error {
-	if err := startEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, "screening_content"); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	if err := w.screen(ctx, job.Args.EpisodeID, job.ID); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	return nil
+	return runEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.JobRow, screeningContent, w.screen)
 }
 
 func (w *ScreenContentWorker) screen(ctx context.Context, episodeID string, jobID int64) error {
@@ -131,21 +133,15 @@ func (w *ScreenContentWorker) screen(ctx context.Context, episodeID string, jobI
 	enabled := w.Config.EffectiveScreening(source).IsEnabled()
 	result := screeningResult{Decision: "allow"}
 	var input screeningInput
-	var usedService, model string
 	if enabled {
 		documents, err := loadEpisodeDocuments(ctx, w.Pool, episodeID)
 		if err != nil {
 			return err
 		}
 		input = makeScreeningInput(w.Config, source, documents)
-		result, usedService, model, err = loadScreening(ctx, w.Pool, episodeID, input.Hash)
+		result, err = loadScreening(ctx, w.Pool, episodeID, input.Hash)
 		if errors.Is(err, pgx.ErrNoRows) {
 			result, err = screenContent(ctx, w.Config, input)
-			usedService = strings.TrimPrefix(result.Service, "llm.")
-			if result.Backend == "jev" {
-				usedService = ""
-			}
-			model = result.Model
 		}
 		if err != nil {
 			return err
@@ -160,11 +156,20 @@ func (w *ScreenContentWorker) screen(ctx context.Context, episodeID string, jobI
 		return err
 	}
 	if enabled {
-		if _, err := tx.Exec(ctx, `INSERT INTO episode_screenings (episode_id, input_hash, decision, reason, llm_service, model, backend, service, skip_probability)
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-   ON CONFLICT (episode_id) DO UPDATE SET input_hash=EXCLUDED.input_hash, decision=EXCLUDED.decision,
-    reason=EXCLUDED.reason, llm_service=EXCLUDED.llm_service, model=EXCLUDED.model, backend=EXCLUDED.backend, service=EXCLUDED.service, skip_probability=EXCLUDED.skip_probability, created_at=now()
-   WHERE episode_screenings.input_hash <> EXCLUDED.input_hash`, episodeID, input.Hash, result.Decision, result.Reason, usedService, model, result.Backend, result.Service, result.SkipProbability); err != nil {
+		llmService := ""
+		if result.Backend == "llm" {
+			llmService = strings.TrimPrefix(result.Service, "llm.")
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO episode_screenings (episode_id, input_hash, decision, reason, llm_service, model, backend, service, skip_probability)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (episode_id) DO UPDATE SET
+			    input_hash = EXCLUDED.input_hash, decision = EXCLUDED.decision, reason = EXCLUDED.reason,
+			    llm_service = EXCLUDED.llm_service, model = EXCLUDED.model, backend = EXCLUDED.backend,
+			    service = EXCLUDED.service, skip_probability = EXCLUDED.skip_probability, created_at = now()
+			WHERE episode_screenings.input_hash <> EXCLUDED.input_hash
+		`, episodeID, input.Hash, result.Decision, result.Reason, llmService, result.Model,
+			result.Backend, result.Service, result.SkipProbability); err != nil {
 			return fmt.Errorf("save screening: %w", err)
 		}
 	}
@@ -195,7 +200,7 @@ func (w *GenerateScriptWorker) routeToScreening(ctx context.Context, episodeID s
 		return false, nil
 	}
 	input := makeScreeningInput(w.Config, source, documents)
-	result, _, _, err := loadScreening(ctx, w.Pool, episodeID, input.Hash)
+	result, err := loadScreening(ctx, w.Pool, episodeID, input.Hash)
 	if err == nil && result.Decision == "allow" {
 		return false, nil
 	}

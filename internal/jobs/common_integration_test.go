@@ -112,8 +112,8 @@ func TestStaleCancelledWorkerDoesNotOverwriteCompletedResumedEpisodeIntegration(
 	cancelledCtx, cancel := context.WithCancelCause(ctx)
 	cancel(river.ErrJobCancelledRemotely)
 	workErr := errors.New("cancelled work returned late")
-	if err := finishEpisodeAttempt(cancelledCtx, pool, episodeID, oldJob.Job.ID, 1, 5, workErr); !errors.Is(err, workErr) {
-		t.Fatalf("finishEpisodeAttempt() error = %v, want wrapped work error", err)
+	if err := failEpisodeAttempt(cancelledCtx, pool, episodeID, oldJob.Job, workErr); !errors.Is(err, workErr) {
+		t.Fatalf("failEpisodeAttempt() error = %v, want wrapped work error", err)
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM episodes WHERE id=$1`, episodeID).Scan(&status); err != nil {

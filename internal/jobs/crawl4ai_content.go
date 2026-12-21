@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 const maxCrawl4AIResponseBytes = 32 << 20
@@ -120,7 +121,7 @@ func crawl4AIClient(service config.Crawl4AIService) (*http.Client, error) {
 	if err != nil {
 		return nil, permanent("invalid Crawl4AI timeout: %v", err)
 	}
-	client, err := contentHTTPClient(service.Proxy, timeout)
+	client, err := httpclient.New(service.Proxy, timeout)
 	if err != nil {
 		return nil, permanent("invalid Crawl4AI proxy: %v", err)
 	}

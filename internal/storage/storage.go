@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 type Client struct {
@@ -27,12 +27,19 @@ func New(cfg config.StorageConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse storage timeout: %w", err)
 	}
+	client, err := NewMinIOClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{client: client, config: cfg, timeout: timeout}, nil
+}
+
+// NewMinIOClient applies the same endpoint and bucket addressing to checks and uploads.
+func NewMinIOClient(cfg config.StorageConfig) (*minio.Client, error) {
 	endpoint, err := url.Parse(cfg.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("parse storage endpoint: %w", err)
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
 	bucketLookup := minio.BucketLookupDNS
 	if cfg.ForcePathStyle {
 		bucketLookup = minio.BucketLookupPath
@@ -42,12 +49,12 @@ func New(cfg config.StorageConfig) (*Client, error) {
 		Secure:       endpoint.Scheme == "https",
 		Region:       cfg.Region,
 		BucketLookup: bucketLookup,
-		Transport:    transport,
+		Transport:    httpclient.Transport(nil),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create storage client: %w", err)
 	}
-	return &Client{client: client, config: cfg, timeout: timeout}, nil
+	return client, nil
 }
 
 func (c *Client) PutPrivate(ctx context.Context, key, contentType string, data []byte) error {

@@ -1,12 +1,10 @@
 package jobs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,7 +13,7 @@ import (
 	"github.com/synrise25/rss-pod/internal/config"
 	"github.com/synrise25/rss-pod/internal/edgetts"
 	"github.com/synrise25/rss-pod/internal/storage"
-	ttspkg "github.com/synrise25/rss-pod/internal/tts"
+	"github.com/synrise25/rss-pod/internal/tts"
 )
 
 type GenerateTTSWorker struct {
@@ -37,20 +35,8 @@ type scriptTurn struct {
 	Text       string
 }
 
-type episodeDialogue struct {
-	ProfileID string
-	config.DialogueProfile
-}
-
 func (w *GenerateTTSWorker) Work(ctx context.Context, job *river.Job[GenerateTTSArgs]) error {
-	if err := startEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, "generating_tts"); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts,
-			fmt.Errorf("mark episode generating TTS: %w", err))
-	}
-	if err := w.generate(ctx, job.Args.EpisodeID, job.ID); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	return nil
+	return runEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.JobRow, generatingTTS, w.generate)
 }
 
 func (w *GenerateTTSWorker) generate(ctx context.Context, episodeID string, jobID int64) error {
@@ -67,13 +53,12 @@ func (w *GenerateTTSWorker) generate(ctx context.Context, episodeID string, jobI
 		return err
 	}
 	if turns[0].Talker != "" {
-		if err := w.generateMultiTalker(ctx, episodeID, jobID, turns, existing); err != nil {
-			return err
-		}
+		err = w.generateMultiTalker(ctx, episodeID, jobID, turns, existing)
 	} else {
-		if err := w.generateSingleTalker(ctx, episodeID, jobID, dialogue.DialogueProfile, turns, existing); err != nil {
-			return err
-		}
+		err = w.generateSingleTalker(ctx, episodeID, jobID, dialogue, turns, existing)
+	}
+	if err != nil {
+		return err
 	}
 
 	tx, err := w.Pool.Begin(ctx)
@@ -105,12 +90,12 @@ func (w *GenerateTTSWorker) generate(ctx context.Context, episodeID string, jobI
 	return nil
 }
 
-func (w *GenerateTTSWorker) generateSingleTalker(ctx context.Context, episodeID string, jobID int64, dialogue config.DialogueProfile, turns []scriptTurn, existing map[int]string) error {
+func (w *GenerateTTSWorker) generateSingleTalker(ctx context.Context, episodeID string, jobID int64, dialogue config.DialogueProfile, turns []scriptTurn, existing map[int]bool) error {
 	for _, turn := range turns {
 		if turn.Talker != "" {
 			return permanent("episode mixes MultiTalker and single-talker voices")
 		}
-		if _, ok := existing[turn.Position]; ok {
+		if existing[turn.Position] {
 			continue
 		}
 		service, ok := w.Config.Services.TTS[turn.TTSService]
@@ -132,11 +117,11 @@ func (w *GenerateTTSWorker) generateSingleTalker(ctx context.Context, episodeID 
 	return nil
 }
 
-func (w *GenerateTTSWorker) generateMultiTalker(ctx context.Context, episodeID string, jobID int64, turns []scriptTurn, existing map[int]string) error {
+func (w *GenerateTTSWorker) generateMultiTalker(ctx context.Context, episodeID string, jobID int64, turns []scriptTurn, existing map[int]bool) error {
 	const position = 0
 	serviceName := turns[0].TTSService
 	voiceName := turns[0].Voice
-	azureTurns := make([]ttspkg.MultiTalkerTurn, len(turns))
+	azureTurns := make([]tts.MultiTalkerTurn, len(turns))
 	for i, turn := range turns {
 		if turn.Talker == "" {
 			return permanent("episode mixes MultiTalker and single-talker voices")
@@ -144,19 +129,19 @@ func (w *GenerateTTSWorker) generateMultiTalker(ctx context.Context, episodeID s
 		if turn.TTSService != serviceName || !strings.EqualFold(turn.Voice, voiceName) {
 			return permanent("episode MultiTalker turns must use the same TTS service and voice model")
 		}
-		azureTurns[i] = ttspkg.MultiTalkerTurn{Speaker: turn.Talker, Text: turn.Text}
+		azureTurns[i] = tts.MultiTalkerTurn{Speaker: turn.Talker, Text: turn.Text}
 	}
 	if serviceName != config.AzureTTSServiceName {
 		return permanent("MultiTalker voice requires the Azure TTS service")
 	}
-	if _, ok := existing[position]; ok {
+	if existing[position] {
 		return nil
 	}
 	service, ok := w.Config.Services.TTS[serviceName]
 	if !ok {
 		return permanent("episode references unknown TTS service %q", serviceName)
 	}
-	audio, err := ttspkg.SynthesizeAzureMultiTalker(ctx, service, voiceName, azureTurns)
+	audio, err := tts.SynthesizeAzureMultiTalker(ctx, service, voiceName, azureTurns)
 	if err != nil {
 		return classifyAzureError(err)
 	}
@@ -204,7 +189,7 @@ func storeAudioSegment(
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		verifyCtx, cancel := episodeFailureUpdateContext(ctx)
+		verifyCtx, cancel := finalizeContext(ctx)
 		defer cancel()
 		var published bool
 		verifyErr := pool.QueryRow(verifyCtx, `
@@ -228,7 +213,7 @@ func deleteRejectedPrivateObject(ctx context.Context, client *storage.Client, ke
 	if errors.Is(publicationErr, errArtifactPublicationUnknown) {
 		return publicationErr
 	}
-	cleanupCtx, cancel := episodeFailureUpdateContext(ctx)
+	cleanupCtx, cancel := finalizeContext(ctx)
 	defer cancel()
 	if err := client.DeletePrivate(cleanupCtx, key); err != nil {
 		return errors.Join(publicationErr, fmt.Errorf("delete rejected private object: %w", err))
@@ -236,18 +221,17 @@ func deleteRejectedPrivateObject(ctx context.Context, client *storage.Client, ke
 	return publicationErr
 }
 
-func (w *GenerateTTSWorker) loadDialogue(ctx context.Context, episodeID string) (episodeDialogue, error) {
-	var dialogue episodeDialogue
+func (w *GenerateTTSWorker) loadDialogue(ctx context.Context, episodeID string) (config.DialogueProfile, error) {
+	var dialogue config.DialogueProfile
 	err := w.Pool.QueryRow(ctx, `
-		SELECT profile_id, rate, volume, pitch
+		SELECT rate, volume, pitch
 		FROM episode_dialogues WHERE episode_id = $1
-	`, episodeID).Scan(&dialogue.ProfileID,
-		&dialogue.Rate, &dialogue.Volume, &dialogue.Pitch)
+	`, episodeID).Scan(&dialogue.Rate, &dialogue.Volume, &dialogue.Pitch)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return episodeDialogue{}, permanent("episode has no dialogue snapshot")
+		return config.DialogueProfile{}, permanent("episode has no dialogue snapshot")
 	}
 	if err != nil {
-		return episodeDialogue{}, fmt.Errorf("load episode dialogue: %w", err)
+		return config.DialogueProfile{}, fmt.Errorf("load episode dialogue: %w", err)
 	}
 	return dialogue, nil
 }
@@ -273,7 +257,7 @@ func (w *GenerateTTSWorker) loadTurns(ctx context.Context, episodeID string) ([]
 		}
 		voice, err := config.ParseSpeakerVoice(turn.TTSService + ":" + turn.Voice)
 		if err != nil {
-			return nil, permanent("episode speaker %s has invalid voice: %v", turn.SpeakerID, err)
+			return nil, permanent("episode speaker %s has invalid voice: %w", turn.SpeakerID, err)
 		}
 		turn.Voice = voice.Voice
 		turn.Talker = voice.Talker
@@ -288,30 +272,30 @@ func (w *GenerateTTSWorker) loadTurns(ctx context.Context, episodeID string) ([]
 	return turns, nil
 }
 
-func (w *GenerateTTSWorker) loadExistingSegments(ctx context.Context, episodeID string) (map[int]string, error) {
-	rows, err := w.Pool.Query(ctx, `SELECT position, tts_service FROM audio_segments WHERE episode_id = $1`, episodeID)
+func (w *GenerateTTSWorker) loadExistingSegments(ctx context.Context, episodeID string) (map[int]bool, error) {
+	rows, err := w.Pool.Query(ctx, `SELECT position FROM audio_segments WHERE episode_id = $1`, episodeID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	result := make(map[int]string)
-	for rows.Next() {
-		var position int
-		var service string
-		if err := rows.Scan(&position, &service); err != nil {
-			return nil, err
-		}
-		result[position] = service
-	}
-	return result, rows.Err()
+	result := make(map[int]bool)
+	var position int
+	_, err = pgx.ForEachRow(rows, []any{&position}, func() error {
+		result[position] = true
+		return nil
+	})
+	return result, err
 }
 
 func synthesizeTurn(ctx context.Context, serviceName string, service config.TTSService, dialogue config.DialogueProfile, voice, text string) ([]byte, error) {
 	switch serviceName {
 	case config.EdgeTTSServiceName:
-		return synthesizeEdge(ctx, service, dialogue, voice, text)
+		audio, err := tts.SynthesizeEdge(ctx, service, dialogue, voice, text)
+		if errors.Is(err, edgetts.ErrInvalidConfig) {
+			return nil, permanent("%w", err)
+		}
+		return audio, err
 	case config.AzureTTSServiceName:
-		audio, err := ttspkg.SynthesizeAzure(ctx, service, voice, text)
+		audio, err := tts.SynthesizeAzure(ctx, service, voice, text)
 		if err == nil {
 			return audio, nil
 		}
@@ -322,49 +306,8 @@ func synthesizeTurn(ctx context.Context, serviceName string, service config.TTSS
 }
 
 func classifyAzureError(err error) error {
-	var responseErr *ttspkg.ResponseError
-	if errors.As(err, &responseErr) && !responseErr.Retryable() {
-		return permanent("Azure TTS request rejected: %v", err)
+	if responseErr, ok := errors.AsType[*tts.ResponseError](err); ok && !responseErr.Retryable() {
+		return permanent("Azure TTS request rejected: %w", err)
 	}
 	return fmt.Errorf("Azure TTS: %w", err)
-}
-
-func synthesizeEdge(ctx context.Context, service config.TTSService, dialogue config.DialogueProfile, voice, text string) ([]byte, error) {
-	connectTimeout, err := time.ParseDuration(service.ConnectTimeout)
-	if err != nil {
-		return nil, permanent("invalid Edge TTS connect timeout: %v", err)
-	}
-	receiveTimeout, err := time.ParseDuration(service.ReceiveTimeout)
-	if err != nil {
-		return nil, permanent("invalid Edge TTS receive timeout: %v", err)
-	}
-	ttsConfig := edgetts.TTSConfig{
-		Voice: voice, Rate: dialogue.Rate, Volume: dialogue.Volume, Pitch: dialogue.Pitch,
-		Boundary: edgetts.SentenceBoundary,
-	}
-	options := []edgetts.CommunicateOption{
-		edgetts.WithConnectTimeout(connectTimeout),
-		edgetts.WithReceiveTimeout(receiveTimeout),
-	}
-	if service.Proxy != "" {
-		options = append(options, edgetts.WithProxy(service.Proxy))
-	}
-	communicate, err := edgetts.NewCommunicate(text, ttsConfig, options...)
-	if err != nil {
-		return nil, permanent("invalid Edge TTS request: %v", err)
-	}
-	var audio bytes.Buffer
-	if err := communicate.Stream(ctx, func(chunk edgetts.TTSChunk) error {
-		if chunk.Type == edgetts.ChunkTypeAudio {
-			_, err := audio.Write(chunk.Data)
-			return err
-		}
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("Edge TTS stream: %w", err)
-	}
-	if audio.Len() == 0 {
-		return nil, fmt.Errorf("Edge TTS returned no audio")
-	}
-	return audio.Bytes(), nil
 }

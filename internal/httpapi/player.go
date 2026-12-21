@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
@@ -143,14 +143,9 @@ func (s *playerServer) listEpisodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *playerServer) episodes(w http.ResponseWriter, r *http.Request, includeHidden bool) {
-	limit := 200
-	if value := r.URL.Query().Get("limit"); value != "" {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < 1 || parsed > 500 {
-			writeError(w, http.StatusBadRequest, "limit must be between 1 and 500")
-			return
-		}
-		limit = parsed
+	limit, ok := parseLimit(w, r.URL.Query().Get("limit"), 200, 500)
+	if !ok {
+		return
 	}
 
 	since, ok := s.parseEditionBoundary(w, r.URL.Query().Get("since"), "since")
@@ -162,14 +157,15 @@ func (s *playerServer) episodes(w http.ResponseWriter, r *http.Request, includeH
 		return
 	}
 	if since != "" && before != "" && since >= before {
-		writeError(w, http.StatusBadRequest, "since must be before before")
+		writeError(w, http.StatusBadRequest, "the start date (since) must be earlier than the end date (before)")
 		return
 	}
 
 	sourceID := r.URL.Query().Get("source_id")
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT e.id, e.source_id, e.title, e.audio_url, e.audio_byte_size, e.audio_duration_seconds,
-		       e.published_at, f.published_at, e.hidden_at IS NOT NULL, to_char(e.edition_date, 'YYYY-MM-DD')
+		       e.published_at, f.published_at AS original_published_at,
+		       e.hidden_at IS NOT NULL AS hidden, to_char(e.edition_date, 'YYYY-MM-DD') AS edition_date
 		FROM episodes e
 		JOIN feed_items f ON f.id = e.feed_item_id
 		WHERE e.status = 'published' AND e.audio_url <> '' AND e.edition_date IS NOT NULL
@@ -185,48 +181,14 @@ func (s *playerServer) episodes(w http.ResponseWriter, r *http.Request, includeH
 		writeError(w, http.StatusInternalServerError, "failed to load episodes")
 		return
 	}
-	defer rows.Close()
-
-	episodes := make([]playerEpisode, 0)
-	for rows.Next() {
-		var episode playerEpisode
-		if err := rows.Scan(
-			&episode.ID,
-			&episode.SourceID,
-			&episode.Title,
-			&episode.AudioURL,
-			&episode.AudioByteSize,
-			&episode.AudioDurationSeconds,
-			&episode.PublishedAt,
-			&episode.OriginalPublishedAt,
-			&episode.Hidden,
-			&episode.EditionDate,
-		); err != nil {
-			slog.Error("scan player episode", "error", err)
-			writeError(w, http.StatusInternalServerError, "failed to load episodes")
-			return
-		}
-		episodes = append(episodes, episode)
-	}
-	if err := rows.Err(); err != nil {
-		slog.Error("iterate player episodes", "error", err)
+	episodes, err := pgx.CollectRows(rows, pgx.RowToStructByName[playerEpisode])
+	if err != nil {
+		slog.Error("read player episodes", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to load episodes")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"episodes": episodes})
-}
-
-func parseOptionalRFC3339(w http.ResponseWriter, value, field string) (*time.Time, bool) {
-	if value == "" {
-		return nil, true
-	}
-	parsed, err := time.Parse(time.RFC3339, value)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, field+" must be an RFC3339 timestamp")
-		return nil, false
-	}
-	return &parsed, true
 }
 
 func (s *playerServer) dateTimezone() string {
@@ -241,8 +203,8 @@ func (s *playerServer) parseEditionBoundary(w http.ResponseWriter, value, field 
 	if value == "" {
 		return "", true
 	}
-	if date, err := time.Parse("2006-01-02", value); err == nil {
-		return date.Format("2006-01-02"), true
+	if _, err := time.Parse(time.DateOnly, value); err == nil {
+		return value, true
 	}
 	stamp, err := time.Parse(time.RFC3339, value)
 	if err != nil {
@@ -254,5 +216,5 @@ func (s *playerServer) parseEditionBoundary(w http.ResponseWriter, value, field 
 		writeError(w, http.StatusInternalServerError, "invalid player timezone")
 		return "", false
 	}
-	return stamp.In(location).Format("2006-01-02"), true
+	return stamp.In(location).Format(time.DateOnly), true
 }

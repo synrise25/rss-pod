@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 type bot struct {
@@ -27,14 +28,9 @@ func newBot(cfg config.TelegramConfig) (*bot, error) {
 	if err != nil {
 		return nil, err
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil // Never inherit HTTP_PROXY or HTTPS_PROXY.
-	if proxy != nil {
-		transport.Proxy = http.ProxyURL(proxy)
-	}
 	return &bot{
 		client: &http.Client{
-			Transport: transport,
+			Transport: httpclient.Transport(proxy),
 			Timeout:   8 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse

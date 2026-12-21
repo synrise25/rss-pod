@@ -98,3 +98,49 @@ func parseScheduleTime(t *testing.T, value string) time.Time {
 	}
 	return parsed
 }
+
+func TestDueSourcePollsMatchEnabledSources(t *testing.T) {
+	cfg := &config.Config{
+		Defaults: config.DefaultsConfig{
+			Schedule: config.ScheduleConfig{Timezone: "Asia/Shanghai"},
+		},
+		Sources: []config.SourceConfig{
+			{ID: "due", Enabled: true, Schedule: config.ScheduleConfig{Cron: "50 21 * * *"}},
+			{ID: "disabled", Enabled: false, Schedule: config.ScheduleConfig{Cron: "50 21 * * *"}},
+			{ID: "other-minute", Enabled: true, Schedule: config.ScheduleConfig{Cron: "49 21 * * *"}},
+		},
+	}
+
+	now := time.Date(2026, time.August, 23, 13, 50, 42, 0, time.UTC)
+	due, err := dueSourcePolls(cfg, now.Add(-time.Minute), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].SourceID != "due" || !due[0].ScheduledFor.Equal(now.Truncate(time.Minute)) {
+		t.Fatalf("dueSourcePolls() = %#v, want only source due at its cron time", due)
+	}
+
+	due, err = dueSourcePolls(cfg, now, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 0 {
+		t.Fatalf("dueSourcePolls() next interval = %#v, want no repeated polls", due)
+	}
+}
+
+func TestDueSourcePollsRejectInvalidCron(t *testing.T) {
+	cfg := &config.Config{
+		Defaults: config.DefaultsConfig{
+			Schedule: config.ScheduleConfig{Timezone: "UTC"},
+		},
+		Sources: []config.SourceConfig{
+			{ID: "broken", Enabled: true, Schedule: config.ScheduleConfig{Cron: "not-a-cron"}},
+		},
+	}
+
+	now := time.Now()
+	if _, err := dueSourcePolls(cfg, now.Add(-time.Minute), now); err == nil {
+		t.Fatal("dueSourcePolls() accepted an invalid cron expression")
+	}
+}

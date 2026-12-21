@@ -20,7 +20,7 @@ func screeningTestConfig(endpoint string) *config.Config {
 	}
 }
 
-func writeScreeningCompletion(w http.ResponseWriter, content string) {
+func writeCompletion(w http.ResponseWriter, content string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": content}}}})
 }
 
@@ -91,13 +91,13 @@ func TestScreeningLLMFallbackAndInvalidResponses(t *testing.T) {
 					w.WriteHeader(tc.status)
 					return
 				}
-				writeScreeningCompletion(w, tc.content)
+				writeCompletion(w, tc.content)
 			}))
 			defer first.Close()
 			backupCalls := 0
 			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				backupCalls++
-				writeScreeningCompletion(w, `{"decision":"allow","reason":"不确定，保留"}`)
+				writeCompletion(w, `{"decision":"allow","reason":"不确定，保留"}`)
 			}))
 			defer backup.Close()
 			cfg := screeningTestConfig(first.URL)
@@ -113,7 +113,7 @@ func TestScreeningLLMFallbackAndInvalidResponses(t *testing.T) {
 }
 
 func TestScreeningAllInvalidDoesNotAllow(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeScreeningCompletion(w, `{"decision":"allow"}`) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeCompletion(w, `{"decision":"allow"}`) }))
 	defer server.Close()
 	cfg := screeningTestConfig(server.URL)
 	result, err := screenContent(context.Background(), cfg, makeScreeningInput(cfg, cfg.Sources[0], nil))

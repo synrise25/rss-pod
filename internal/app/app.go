@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -179,12 +180,7 @@ func newRiverClient(cfg *config.Config, pool *pgxpool.Pool, queueNames []string)
 }
 
 func configuredQueues(cfg *config.Config) []string {
-	names := make([]string, 0, len(cfg.Runtime.Jobs.Queues))
-	for name := range cfg.Runtime.Jobs.Queues {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(cfg.Runtime.Jobs.Queues))
 }
 
 func ParseQueues(cfg *config.Config, value string) ([]string, error) {

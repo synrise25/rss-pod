@@ -1,9 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const vm = require('node:vm');
+const { Playback } = require('../playback.js');
+const { attachMediaSession } = require('../media-session.js');
 
-const source = readFileSync(require('node:path').join(__dirname, '../app.js'), 'utf8');
 const safari = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0.1 Mobile/15E148 Safari/604.1';
 const chrome = 'Mozilla/5.0 AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36';
 
@@ -23,28 +22,15 @@ function fixture(userAgent = chrome) {
     setPositionState(position) { positions.push(position); },
     setActionHandler(action, handler) { registrations.push(action); actions[action] = handler; },
   };
-  const context = vm.createContext({
-    AbortController, window: {}, navigator: { mediaSession: session, userAgent },
-    elements: { audio, playToggle: { classList: { toggle() {} }, setAttribute() {} } },
-    state: { currentEpisodeID: 'a' }, audioEvents: null,
-    copy: { play: 'Play', pause: 'Pause', mediaAlbum: 'Podcasts' }, MEDIA_ARTWORK: [], DEFAULT_SEEK_OFFSET: 10,
-    sourceName: () => 'Source', isDemoMode: () => true,
-    renderEpisodeList() {}, scrollCurrentEpisodeIntoView() {}, applyPlaybackRate() {},
-    updateProgress() {}, persistResumeState() {}, updateNextAudio() {}, clearNextAudio() {},
-    moveInQueue() {},
-  });
-  for (const name of [
-    'safePlay', 'bindAudioEvents', 'renderPlaybackState', 'getMediaSession',
-    'updateMediaSession', 'updateMediaSessionPlaybackState', 'updateMediaSessionPosition',
-    'registerMediaSessionActions', 'useNativeMediaSessionControls', 'seekBy', 'seekTo',
-  ]) {
-    const match = source.match(new RegExp(`(?:async )?function ${name}\\(`));
-    const rest = source.slice(match.index);
-    vm.runInContext(rest.slice(0, rest.indexOf('\n}\n') + 3), context);
-  }
-  context.bindAudioEvents();
-  context.updateMediaSession({ title: 'Episode', sourceID: 'source', durationSeconds: 120 });
-  return { context, audio, session, actions, positions, registrations, writes };
+  const browser = { navigator: { mediaSession: session, userAgent } };
+  const player = new Playback(audio, { browser });
+  audio.load = () => {};
+  const updateMediaSession = attachMediaSession(player, browser);
+  const episode = { id: 'a', title: 'Episode', audioURL: 'episode.mp3', durationSeconds: 120 };
+  player.setSpeed(1.5);
+  player.selectEpisode(episode);
+  updateMediaSession(episode, 'Source', 'Podcasts');
+  return { player, browser, updateMediaSession, audio, session, actions, positions, registrations, writes };
 }
 
 test('WebKit retains native transport controls and receives no declared state writes', async () => {
@@ -53,7 +39,7 @@ test('WebKit retains native transport controls and receives no declared state wr
     assert.equal(f.actions.play, null);
     assert.equal(f.actions.pause, null);
     assert.equal(f.session.metadata.title, 'Episode');
-    await f.context.safePlay();
+    await f.player.play();
     f.audio.dispatchEvent(new Event('playing'));
     f.audio.dispatchEvent(new Event('timeupdate'));
     f.audio.pause();
@@ -64,7 +50,7 @@ test('WebKit retains native transport controls and receives no declared state wr
 
 test('WebKit still receives duration, progress, seeks and playback speed', async () => {
   const f = fixture(safari);
-  await f.context.safePlay();
+  await f.player.play();
   for (const type of ['loadedmetadata', 'durationchange', 'timeupdate', 'seeked', 'ratechange']) {
     f.audio.currentTime += 5;
     f.audio.dispatchEvent(new Event(type));
@@ -76,7 +62,7 @@ test('WebKit still receives duration, progress, seeks and playback speed', async
 test('WebKit keeps queue navigation and seek actions while native transport is used', () => {
   const f = fixture(safari);
   const moves = [];
-  f.context.moveInQueue = offset => moves.push(offset);
+  f.player.moveInQueue = offset => moves.push(offset);
   f.actions.nexttrack();
   f.actions.previoustrack();
   assert.deepEqual(moves, [1, -1]);
@@ -105,16 +91,16 @@ test('Chromium and partial embedded clients retain scripted play and pause actio
 test('play and pause events leave registered system actions in place', async () => {
   const f = fixture();
   const count = f.registrations.length;
-  await f.context.safePlay();
+  await f.player.play();
   f.audio.pause();
-  await f.context.safePlay();
+  await f.player.play();
   assert.equal(f.registrations.length, count);
 });
 
 test('ending in the background keeps native state ownership and advances the queue once', () => {
   const f = fixture(safari);
   let advances = 0;
-  f.context.moveInQueue = () => advances++;
+  f.player.moveInQueue = () => advances++;
   f.audio.ended = true;
   f.audio.currentTime = f.audio.duration;
   f.audio.dispatchEvent(new Event('pause'));
@@ -130,9 +116,9 @@ test('missing and partial media-session capabilities do not interrupt playback',
     setActionHandler() { throw new Error('Unsupported'); },
   }]) {
     const f = fixture();
-    f.context.navigator.mediaSession = mediaSession;
-    f.context.updateMediaSession({ title: 'Episode', sourceID: 'source', durationSeconds: 120 });
-    await f.context.safePlay();
+    f.browser.navigator.mediaSession = mediaSession;
+    f.updateMediaSession({ title: 'Episode', sourceID: 'source', durationSeconds: 120 });
+    await f.player.play();
     assert.equal(f.audio.paused, false);
     f.audio.pause();
   }

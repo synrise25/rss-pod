@@ -1,9 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const vm = require('node:vm');
-
-const source = readFileSync(require('node:path').join(__dirname, '../app.js'), 'utf8');
+const { createEpisodeList } = require('../player-view.js');
+const { Playback } = require('../playback.js');
+const { translations: { en: copy } } = require('../locale.js');
 
 function fixture() {
   class Element {
@@ -19,9 +18,10 @@ function fixture() {
       };
     }
     setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
     addEventListener() {}
     append(child) { this.children.push(...(child.fragment ? child.children : [child])); }
-    replaceChildren() { this.children = []; }
+    replaceChildren(child) { this.children = []; this.append(child); }
   }
   const episodeList = new Element();
   const audio = new EventTarget();
@@ -41,25 +41,15 @@ function fixture() {
     },
   };
   const episodes = ['a', 'b'].map(id => ({ id, title: `Episode ${id}`, sourceID: 'source' }));
-  const context = vm.createContext({
-    AbortController,
-    elements: { audio, playToggle, episodeList, rowTemplate },
-    state: { currentEpisodeID: 'a' },
-    isAdminPage: false, audioEvents: null,
-    copy: { play: 'Play', pause: 'Pause', playEpisode: title => `Play: ${title}`, pauseEpisode: title => `Pause: ${title}` },
-    document: { createDocumentFragment: () => Object.assign(new Element(), { fragment: true }) },
-    visibleEpisodes: () => episodes, sourceName: () => 'Source',
-    setStatus() {}, renderEpisodeDuration() {}, updateQueueButtons() {},
-    updateMediaSessionPlaybackState() {}, updateMediaSessionPosition() {},
-    registerMediaSessionActions() {}, scrollCurrentEpisodeIntoView() {},
-    updateNextAudio() {}, clearNextAudio() {},
-  });
-  for (const name of ['renderEpisodeList', 'renderPlaybackState', 'bindAudioEvents']) {
-    const rest = source.slice(source.indexOf(`function ${name}(`));
-    vm.runInContext(rest.slice(0, rest.indexOf('\n}\n') + 3), context);
-  }
-  context.bindAudioEvents();
-  return { context, audio, playToggle, episodeList };
+  episodeList.ownerDocument = { createDocumentFragment: () => Object.assign(new Element(), { fragment: true }) };
+  const elements = { audio, playToggle, episodeList, rowTemplate, previousButton: {}, nextButton: {} };
+  audio.load = () => {};
+  const player = new Playback(audio, { browser: {}, onPlayingChange: () => list.updatePlayback() });
+  const list = createEpisodeList(elements, player, copy, () => 'Source');
+  player.setQueue(episodes);
+  player.selectEpisode(episodes[0]);
+  list.render();
+  return { player, list, audio, playToggle, episodeList };
 }
 
 function assertControls(f, currentID, playing) {
@@ -76,10 +66,12 @@ function assertControls(f, currentID, playing) {
 
 test('play and pause events keep both controls synchronized through repeated toggles', () => {
   const f = fixture();
+  const row = f.episodeList.children[0];
   for (const playing of [false, true, false, true, false]) {
     f.audio.paused = !playing;
     f.audio.dispatchEvent(new Event(playing ? 'play' : 'pause'));
     assertControls(f, 'a', playing);
+    assert.equal(f.episodeList.children[0], row, 'keep the focused row mounted');
   }
 });
 
@@ -87,10 +79,10 @@ test('switching episodes moves the pause symbol to the active row and survives l
   const f = fixture();
   f.audio.paused = false;
   f.audio.dispatchEvent(new Event('play'));
-  f.context.state.currentEpisodeID = 'b';
-  f.context.renderEpisodeList();
+  f.player.selectEpisode(f.player.queue[1]);
+  f.list.updatePlayback();
   assertControls(f, 'b', true);
-  f.context.renderEpisodeList();
+  f.list.render();
   assertControls(f, 'b', true);
   f.audio.paused = true;
   f.audio.dispatchEvent(new Event('pause'));
