@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/synrise25/rss-pod/internal/config"
@@ -297,7 +298,6 @@ func (s *adminServer) listSkipped(w http.ResponseWriter, r *http.Request) {
 		s.unavailable(w, err)
 		return
 	}
-	defer rows.Close()
 	type skippedEpisode struct {
 		Backend         string    `json:"backend"`
 		Service         string    `json:"service"`
@@ -310,16 +310,8 @@ func (s *adminServer) listSkipped(w http.ResponseWriter, r *http.Request) {
 		Model           string    `json:"model"`
 		CreatedAt       time.Time `json:"created_at"`
 	}
-	items := make([]skippedEpisode, 0)
-	for rows.Next() {
-		var item skippedEpisode
-		if err := rows.Scan(&item.ID, &item.SourceID, &item.Title, &item.Reason, &item.LLMService, &item.Model, &item.CreatedAt, &item.Backend, &item.Service, &item.SkipProbability); err != nil {
-			s.unavailable(w, err)
-			return
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByName[skippedEpisode])
+	if err != nil {
 		s.unavailable(w, err)
 		return
 	}
