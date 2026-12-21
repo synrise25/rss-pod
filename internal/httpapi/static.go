@@ -1,8 +1,6 @@
 package httpapi
 
 import (
-	"io/fs"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,14 +9,7 @@ import (
 )
 
 func playerWebHandler() http.Handler {
-	files, err := fs.Sub(webui.Files, ".")
-	if err != nil {
-		slog.Error("prepare embedded player UI", "error", err)
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "player UI unavailable", http.StatusInternalServerError)
-		})
-	}
-	fileServer := http.FileServer(http.FS(files))
+	fileServer := http.FileServer(http.FS(webui.Files))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -39,11 +30,11 @@ func playerWebHandler() http.Handler {
 			http.Redirect(w, r, target, http.StatusFound)
 			return
 		}
-		if r.URL.Path == "/zh-cn" || r.URL.Path == "/zh-cn/" {
-			r = r.Clone(r.Context())
-			r.URL.Path = "/"
-		} else if r.URL.Path == "/en" || r.URL.Path == "/en/" {
-			w.Header().Set("Content-Language", "en")
+		switch r.URL.Path {
+		case "/en", "/en/", "/zh-cn", "/zh-cn/":
+			if strings.HasPrefix(r.URL.Path, "/en") {
+				w.Header().Set("Content-Language", "en")
+			}
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
 		}

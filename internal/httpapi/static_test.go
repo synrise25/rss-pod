@@ -138,18 +138,25 @@ func TestPlayerWebHandlerServesGitHubIcon(t *testing.T) {
 	}
 }
 
-func TestPlayerWebHandlerServesThemeAssets(t *testing.T) {
+func TestPlayerWebHandlerServesStylesAndScripts(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range []string{"/theme.js", "/themes.css"} {
+	for _, path := range []string{
+		"/theme.js", "/app.css", "/themes.css", "/app.js", "/admin.js", "/episodes.js",
+		"/locale.js", "/media-session.js", "/notice.js", "/playback.js", "/player-view.js", "/preferences.js",
+	} {
 		request := httptest.NewRequest(http.MethodGet, path, nil)
 		response := httptest.NewRecorder()
 		playerWebHandler().ServeHTTP(response, request)
 		if response.Code != http.StatusOK || response.Body.Len() == 0 {
-			t.Fatalf("%s: embedded theme asset unavailable (status %d)", path, response.Code)
+			t.Fatalf("%s: embedded player asset unavailable (status %d)", path, response.Code)
 		}
-		if strings.HasPrefix(response.Header().Get("Content-Type"), "text/html") {
-			t.Fatalf("%s: theme asset served as HTML", path)
+		want := "javascript"
+		if strings.HasSuffix(path, ".css") {
+			want = "text/css"
+		}
+		if got := response.Header().Get("Content-Type"); !strings.Contains(got, want) {
+			t.Fatalf("%s: Content-Type = %q, want %s", path, got, want)
 		}
 	}
 }
