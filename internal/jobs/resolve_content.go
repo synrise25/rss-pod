@@ -7,8 +7,8 @@ import (
 	"html"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -20,6 +20,7 @@ import (
 	htmlnode "golang.org/x/net/html"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 type ResolveContentWorker struct {
@@ -36,14 +37,7 @@ type resolvedDocument struct {
 }
 
 func (w *ResolveContentWorker) Work(ctx context.Context, job *river.Job[ResolveContentArgs]) error {
-	if err := startEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, "resolving_content"); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts,
-			fmt.Errorf("mark episode resolving content: %w", err))
-	}
-	if err := w.resolve(ctx, job.Args.EpisodeID, job.ID); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	return nil
+	return runEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.JobRow, resolvingContent, w.resolve)
 }
 
 func (w *ResolveContentWorker) resolve(ctx context.Context, episodeID string, jobID int64) error {
@@ -116,10 +110,7 @@ func (w *ResolveContentWorker) resolve(ctx context.Context, episodeID string, jo
 			return fmt.Errorf("store document: %w", err)
 		}
 	}
-	var next river.JobArgs = GenerateScriptArgs{EpisodeID: episodeID}
-	if w.Config.EffectiveScreening(source).IsEnabled() {
-		next = ScreenContentArgs{EpisodeID: episodeID}
-	}
+	next := jobAfterContent(episodeID, w.Config.EffectiveScreening(source))
 	inserted, err := w.River.InsertTx(ctx, tx, next, nil)
 	if err != nil {
 		return fmt.Errorf("enqueue %s: %w", next.Kind(), err)
@@ -141,6 +132,13 @@ func (w *ResolveContentWorker) resolve(ctx context.Context, episodeID string, jo
 	return nil
 }
 
+func jobAfterContent(episodeID string, screening config.ScreeningConfig) river.JobArgs {
+	if screening.IsEnabled() {
+		return ScreenContentArgs{EpisodeID: episodeID}
+	}
+	return GenerateScriptArgs{EpisodeID: episodeID}
+}
+
 func (w *ResolveContentWorker) fetchJina(ctx context.Context, targetURL string, contentConfig config.ContentConfig) (string, error) {
 	service := contentConfig.Jina.EffectiveService(w.Config.Services.Content.Jina)
 	baseURL := strings.TrimSpace(service.BaseURL)
@@ -151,7 +149,7 @@ func (w *ResolveContentWorker) fetchJina(ctx context.Context, targetURL string, 
 	if err != nil {
 		return "", permanent("invalid Jina timeout: %v", err)
 	}
-	client, err := contentHTTPClient(service.Proxy, timeout)
+	client, err := httpclient.New(service.Proxy, timeout)
 	if err != nil {
 		return "", permanent("invalid Jina proxy: %v", err)
 	}
@@ -214,12 +212,8 @@ func (w *ResolveContentWorker) fetchDerivedRSS(ctx context.Context, source confi
 		return nil, permanent("render derived-rss URL: %v", err)
 	}
 	feedURL := rendered.String()
-	client, err := contentHTTPClient("", 30*time.Second)
-	if err != nil {
-		return nil, err
-	}
 	parser := gofeed.NewParser()
-	parser.Client = client
+	parser.Client = httpclient.Direct(30 * time.Second)
 	feed, err := parser.ParseURLWithContext(feedURL, ctx)
 	if err != nil {
 		return nil, fmt.Errorf("fetch derived feed: %w", err)
@@ -242,9 +236,7 @@ func (w *ResolveContentWorker) fetchDerivedRSS(ctx context.Context, source confi
 	}
 	if len(documents) > 0 {
 		if metadata, ok := derivedFeedMetadataDocument(feed); ok {
-			documents = append(documents, resolvedDocument{})
-			copy(documents[1:], documents[:len(documents)-1])
-			documents[0] = metadata
+			documents = slices.Insert(documents, 0, metadata)
 		}
 	}
 	return documents, nil
@@ -262,20 +254,6 @@ func derivedFeedMetadataDocument(feed *gofeed.Feed) (resolvedDocument, bool) {
 	}, true
 }
 
-func contentHTTPClient(proxy string, timeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	proxy = strings.TrimSpace(proxy)
-	if proxy != "" {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
-			return nil, fmt.Errorf("invalid proxy URL %q", proxy)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
-	return &http.Client{Transport: transport, Timeout: timeout}, nil
-}
-
 func htmlToText(input string) string {
 	if strings.TrimSpace(input) == "" {
 		return ""
@@ -285,12 +263,12 @@ func htmlToText(input string) string {
 		return strings.TrimSpace(html.UnescapeString(input))
 	}
 	var builder strings.Builder
-	var walk func(*htmlnode.Node, bool)
-	walk = func(node *htmlnode.Node, skipped bool) {
+	var walk func(*htmlnode.Node)
+	walk = func(node *htmlnode.Node) {
 		if node.Type == htmlnode.ElementNode && (node.Data == "script" || node.Data == "style") {
-			skipped = true
+			return
 		}
-		if !skipped && node.Type == htmlnode.TextNode {
+		if node.Type == htmlnode.TextNode {
 			text := strings.TrimSpace(node.Data)
 			if text != "" {
 				if builder.Len() > 0 {
@@ -300,16 +278,16 @@ func htmlToText(input string) string {
 			}
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walk(child, skipped)
+			walk(child)
 		}
-		if !skipped && node.Type == htmlnode.ElementNode {
+		if node.Type == htmlnode.ElementNode {
 			switch node.Data {
 			case "p", "div", "li", "br", "h1", "h2", "h3", "h4", "blockquote":
 				builder.WriteByte('\n')
 			}
 		}
 	}
-	walk(root, false)
+	walk(root)
 	lines := strings.FieldsFunc(builder.String(), func(r rune) bool { return r == '\n' || r == '\r' })
 	for i := range lines {
 		lines[i] = strings.Join(strings.Fields(lines[i]), " ")

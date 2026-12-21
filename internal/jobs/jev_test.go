@@ -35,7 +35,7 @@ func TestJevChain(t *testing.T) {
 			calls := 0
 			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
-				writeScreeningCompletion(w, `{"decision":"allow","reason":"LLM fallback"}`)
+				writeCompletion(w, `{"decision":"allow","reason":"LLM fallback"}`)
 			}))
 			defer backup.Close()
 			jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +131,7 @@ func TestJevTimeoutFallsBack(t *testing.T) {
 	}))
 	defer slow.Close()
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeScreeningCompletion(w, `{"decision":"skip","reason":"fallback"}`)
+		writeCompletion(w, `{"decision":"skip","reason":"fallback"}`)
 	}))
 	defer backup.Close()
 	cfg := screeningTestConfig(backup.URL)
@@ -147,7 +147,7 @@ func TestExplicitLLMChainFallsThroughPermanentError(t *testing.T) {
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
 	defer first.Close()
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeScreeningCompletion(w, `{"decision":"allow","reason":"fallback"}`)
+		writeCompletion(w, `{"decision":"allow","reason":"fallback"}`)
 	}))
 	defer second.Close()
 	cfg := screeningTestConfig(first.URL)

@@ -9,11 +9,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 )
 
 type permanentError struct{ err error }
 
-const episodeFailureUpdateTimeout = 5 * time.Second
+const finalizeTimeout = 5 * time.Second
 
 var errEpisodeAttemptSuperseded = errors.New("episode attempt was superseded by a newer job")
 
@@ -24,21 +25,55 @@ func permanent(format string, args ...any) error {
 	return &permanentError{err: fmt.Errorf(format, args...)}
 }
 
-func finishEpisodeAttempt(ctx context.Context, pool *pgxpool.Pool, episodeID string, jobID int64, attempt, maxAttempts int, workErr error) error {
+type episodeStatus string
+
+const (
+	resolvingContent episodeStatus = "resolving_content"
+	screeningContent episodeStatus = "screening_content"
+	generatingScript episodeStatus = "generating_script"
+	generatingTTS    episodeStatus = "generating_tts"
+	composing        episodeStatus = "composing"
+)
+
+// Each stage claims the episode before doing work. The stage itself commits
+// its artifacts and hands ownership to the next job in one transaction.
+func runEpisodeAttempt(
+	ctx context.Context, pool *pgxpool.Pool, episodeID string, job *rivertype.JobRow,
+	status episodeStatus, work func(context.Context, string, int64) error,
+) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE episodes
+		SET status = $3, error = '', active_job_id = $2, updated_at = now()
+		WHERE id = $1 AND (active_job_id IS NULL OR active_job_id = $2)
+	`, episodeID, job.ID, status)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("start episode stage %s: %w", status, err)
+	case tag.RowsAffected() == 0:
+		err = errEpisodeAttemptSuperseded
+	default:
+		err = work(ctx, episodeID, job.ID)
+	}
+	if err == nil {
+		return nil
+	}
+	return failEpisodeAttempt(ctx, pool, episodeID, job, err)
+}
+
+func failEpisodeAttempt(ctx context.Context, pool *pgxpool.Pool, episodeID string, job *rivertype.JobRow, workErr error) error {
 	if errors.Is(workErr, errEpisodeAttemptSuperseded) {
 		return river.JobCancel(workErr)
 	}
-	var permanentErr *permanentError
-	isPermanent := errors.As(workErr, &permanentErr)
-	status := episodeFailureStatus(ctx, isPermanent, attempt, maxAttempts)
-	updateCtx, cancel := episodeFailureUpdateContext(ctx)
+	_, isPermanent := errors.AsType[*permanentError](workErr)
+	status := failureStatus(ctx, isPermanent, job.Attempt, job.MaxAttempts)
+	updateCtx, cancel := finalizeContext(ctx)
 	defer cancel()
 	if _, err := pool.Exec(updateCtx, `
 		UPDATE episodes
 		SET status = $3, error = $4, active_job_id = $2, updated_at = now()
 		WHERE id = $1 AND (active_job_id IS NULL OR active_job_id = $2)
-	`, episodeID, jobID, status, workErr.Error()); err != nil {
-		return fmt.Errorf("%v; update episode failure: %w", workErr, err)
+	`, episodeID, job.ID, status, workErr.Error()); err != nil {
+		return fmt.Errorf("%w; update episode failure: %w", workErr, err)
 	}
 	if isPermanent {
 		return river.JobCancel(workErr)
@@ -46,12 +81,8 @@ func finishEpisodeAttempt(ctx context.Context, pool *pgxpool.Pool, episodeID str
 	return workErr
 }
 
-func startEpisodeAttempt(ctx context.Context, pool *pgxpool.Pool, episodeID string, jobID int64, status string) error {
-	tag, err := pool.Exec(ctx, `
-		UPDATE episodes
-		SET status = $3, error = '', active_job_id = $2, updated_at = now()
-		WHERE id = $1 AND (active_job_id IS NULL OR active_job_id = $2)
-	`, episodeID, jobID, status)
+func lockEpisodeAttempt(ctx context.Context, tx pgx.Tx, episodeID string, jobID int64) error {
+	tag, err := tx.Exec(ctx, "SELECT 1 FROM episodes WHERE id = $1 AND active_job_id = $2 FOR UPDATE", episodeID, jobID)
 	if err != nil {
 		return err
 	}
@@ -61,35 +92,17 @@ func startEpisodeAttempt(ctx context.Context, pool *pgxpool.Pool, episodeID stri
 	return nil
 }
 
-func lockEpisodeAttempt(ctx context.Context, tx pgx.Tx, episodeID string, jobID int64) error {
-	var isOwner bool
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(active_job_id = $2, false)
-		FROM episodes WHERE id = $1 FOR UPDATE
-	`, episodeID, jobID).Scan(&isOwner); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errEpisodeAttemptSuperseded
-		}
-		return err
-	}
-	if !isOwner {
-		return errEpisodeAttemptSuperseded
-	}
-	return nil
-}
-
-func episodeFailureStatus(ctx context.Context, isPermanent bool, attempt, maxAttempts int) string {
-	// River permanently cancels a remotely cancelled job instead of scheduling
-	// another attempt. Keep the business state consistent with that terminal
-	// queue state so the episode can be retried through the management API.
+func failureStatus(ctx context.Context, isPermanent bool, attempt, maxAttempts int) string {
+	// River does not retry a remotely cancelled job, even with attempts left.
 	if isPermanent || attempt >= maxAttempts || errors.Is(context.Cause(ctx), river.ErrJobCancelledRemotely) {
 		return "failed"
 	}
 	return "retrying"
 }
 
-func episodeFailureUpdateContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), episodeFailureUpdateTimeout)
+// Bound final writes and publication checks even if the worker was cancelled.
+func finalizeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 }
 
 type ResolveContentArgs struct {

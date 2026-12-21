@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
@@ -22,14 +23,7 @@ type ComposeEpisodeWorker struct {
 }
 
 func (w *ComposeEpisodeWorker) Work(ctx context.Context, job *river.Job[ComposeEpisodeArgs]) error {
-	if err := startEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, "composing"); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts,
-			fmt.Errorf("mark episode composing: %w", err))
-	}
-	if err := w.compose(ctx, job.Args.EpisodeID, job.ID); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	return nil
+	return runEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.JobRow, composing, w.compose)
 }
 
 func (w *ComposeEpisodeWorker) compose(ctx context.Context, episodeID string, jobID int64) error {
@@ -46,21 +40,13 @@ func (w *ComposeEpisodeWorker) compose(ctx context.Context, episodeID string, jo
 	if err != nil {
 		return fmt.Errorf("query audio segments: %w", err)
 	}
-	defer rows.Close()
 	type segment struct {
-		position int
-		key      string
+		Position  int
+		ObjectKey string
 	}
-	var segments []segment
-	for rows.Next() {
-		var value segment
-		if err := rows.Scan(&value.position, &value.key); err != nil {
-			return err
-		}
-		segments = append(segments, value)
-	}
-	if err := rows.Err(); err != nil {
-		return err
+	segments, err := pgx.CollectRows(rows, pgx.RowToStructByName[segment])
+	if err != nil {
+		return fmt.Errorf("read audio segments: %w", err)
 	}
 	if len(segments) == 0 {
 		return fmt.Errorf("episode has no audio segments")
@@ -69,28 +55,23 @@ func (w *ComposeEpisodeWorker) compose(ctx context.Context, episodeID string, jo
 	var audio bytes.Buffer
 	var audioDuration time.Duration
 	for expected, segment := range segments {
-		if segment.position != expected {
+		if segment.Position != expected {
 			return fmt.Errorf("audio segment position gap at %d", expected)
 		}
-		data, err := w.Storage.GetPrivate(ctx, segment.key)
+		data, err := w.Storage.GetPrivate(ctx, segment.ObjectKey)
 		if err != nil {
 			return err
 		}
 		duration, err := audioinfo.MP3Duration(data)
 		if err != nil {
-			return fmt.Errorf("read duration of audio segment %s: %w", segment.key, err)
+			return fmt.Errorf("read duration of audio segment %s: %w", segment.ObjectKey, err)
 		}
 		audioDuration += duration
-		if _, err := audio.Write(data); err != nil {
-			return err
-		}
+		audio.Write(data)
 	}
 	durationSeconds := int64(math.Round(audioDuration.Seconds()))
 	if durationSeconds < 1 {
 		return fmt.Errorf("composed audio duration is invalid: %s", audioDuration)
-	}
-	if audio.Len() == 0 {
-		return fmt.Errorf("composed audio is empty")
 	}
 	key := episodeMediaObjectKey(sourceID, episodeID, jobID)
 	if err := w.Storage.PutMedia(ctx, key, "audio/mpeg", audio.Bytes()); err != nil {
@@ -105,7 +86,7 @@ func (w *ComposeEpisodeWorker) compose(ctx context.Context, episodeID string, jo
 	`, episodeID, key, publicURL, audio.Len(), durationSeconds, jobID)
 	if err != nil {
 		publishErr := fmt.Errorf("publish episode: %w", err)
-		verifyCtx, cancel := episodeFailureUpdateContext(ctx)
+		verifyCtx, cancel := finalizeContext(ctx)
 		defer cancel()
 		var published bool
 		verifyErr := w.Pool.QueryRow(verifyCtx, `
@@ -127,7 +108,7 @@ func (w *ComposeEpisodeWorker) compose(ctx context.Context, episodeID string, jo
 }
 
 func (w *ComposeEpisodeWorker) deleteRejectedMediaObject(ctx context.Context, key string, publicationErr error) error {
-	cleanupCtx, cancel := episodeFailureUpdateContext(ctx)
+	cleanupCtx, cancel := finalizeContext(ctx)
 	defer cancel()
 	if err := w.Storage.DeleteMedia(cleanupCtx, key); err != nil {
 		return errors.Join(publicationErr, fmt.Errorf("delete rejected media object: %w", err))

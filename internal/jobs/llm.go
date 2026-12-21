@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 // callLLMCompletion shares transport and error classification across script generation and screening.
@@ -37,7 +38,7 @@ func callLLMCompletion(ctx context.Context, service config.LLMService, systemPro
 	}
 	req.Header.Set("Authorization", "Bearer "+service.APIKey)
 	req.Header.Set("Content-Type", "application/json")
-	client, err := contentHTTPClient(service.Proxy, timeout)
+	client, err := httpclient.New(service.Proxy, timeout)
 	if err != nil {
 		return "", false, fmt.Errorf("invalid proxy: %w", err)
 	}

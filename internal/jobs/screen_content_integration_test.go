@@ -30,7 +30,7 @@ func TestScreeningPipelineIntegration(t *testing.T) {
 				if decision == "invalid" {
 					content = `{broken`
 				}
-				writeScreeningCompletion(w, content)
+				writeCompletion(w, content)
 			}))
 			defer server.Close()
 			cfg := screeningTestConfig(server.URL)
@@ -138,7 +138,7 @@ func TestQueuedScriptCannotBypassScreeningIntegration(t *testing.T) {
 	pool := jobsTestPool(t)
 	ctx := context.Background()
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeScreeningCompletion(w, `{"decision":"allow","reason":"substantive discussion"}`)
+		writeCompletion(w, `{"decision":"allow","reason":"substantive discussion"}`)
 	}))
 	defer llm.Close()
 	cfg := screeningTestConfig(llm.URL)
@@ -234,7 +234,7 @@ func TestJevPersistenceAndRoutingIntegration(t *testing.T) {
 					w.Write([]byte(`{"model":"jev-resolved","answers":{"skip":{"type":"noul","noul":` + probability + `}}}`))
 					return
 				}
-				writeScreeningCompletion(w, `{"decision":"allow","reason":"fallback"}`)
+				writeCompletion(w, `{"decision":"allow","reason":"fallback"}`)
 			}))
 			defer server.Close()
 			cfg := screeningTestConfig(server.URL)
@@ -272,7 +272,7 @@ func TestJevPersistenceAndRoutingIntegration(t *testing.T) {
 				t.Fatalf("status=%s", status)
 			}
 			input := makeScreeningInput(cfg, cfg.Sources[0], []llmDocument{{Position: 0, Content: "substantive content"}})
-			cached, _, _, err := loadScreening(ctx, pool, id, input.Hash)
+			cached, err := loadScreening(ctx, pool, id, input.Hash)
 			if err != nil || cached.Service != service || cached.Model != model {
 				t.Fatalf("cache=%+v err=%v", cached, err)
 			}

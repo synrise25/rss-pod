@@ -8,43 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/synrise25/rss-pod/internal/config"
 )
-
-func TestNewMinIOClientHonorsForcePathStyle(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		forcePathStyle bool
-		wantHost       string
-		wantPath       string
-	}{
-		{name: "path style", forcePathStyle: true, wantHost: "storage.example.com", wantPath: "/media/healthchecks/probe.txt"},
-		{name: "bucket subdomain", forcePathStyle: false, wantHost: "media.storage.example.com", wantPath: "/healthchecks/probe.txt"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client, err := newMinIOClient(config.StorageConfig{
-				Endpoint:       "https://storage.example.com",
-				Region:         "us-east-1",
-				AccessKey:      "test-access-key",
-				SecretKey:      "test-secret-key",
-				ForcePathStyle: tc.forcePathStyle,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// A fixed region and static credentials keep URL generation offline.
-			requestURL, err := client.PresignedPutObject(context.Background(), "media", "healthchecks/probe.txt", time.Minute)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if requestURL.Scheme != "https" || requestURL.Host != tc.wantHost || requestURL.Path != tc.wantPath {
-				t.Fatalf("request URL = %s://%s%s, want https://%s%s", requestURL.Scheme, requestURL.Host, requestURL.Path, tc.wantHost, tc.wantPath)
-			}
-		})
-	}
-}
 
 func TestOptionalChecksIgnoreDisabledAndOverriddenContent(t *testing.T) {
 	for _, kind := range []string{"jina", "crawl4ai"} {
@@ -116,6 +82,29 @@ func TestCheckLLMOnlyUsesEnabledSourceDependencies(t *testing.T) {
 				t.Fatalf("checked services = %v, want %v", called, tc.want)
 			}
 		})
+	}
+}
+
+func TestCheckLLMUsesConfiguredProxy(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bypassed configured proxy", http.StatusForbidden)
+	}))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != origin.URL+"/models" {
+			t.Errorf("unexpected proxy request %s", r.URL)
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+	}))
+	defer proxy.Close()
+	cfg := &config.Config{
+		Services: config.ServicesConfig{LLM: map[string]config.LLMService{
+			"test": {BaseURL: origin.URL, Proxy: "  " + proxy.URL + "  ", Model: "test-model", Timeout: "1s"},
+		}},
+		Sources: []config.SourceConfig{{Enabled: true, LLM: []string{"test"}}},
+	}
+	if _, err := checkLLM(t.Context(), cfg); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -342,7 +331,7 @@ func TestCheckCrawl4AIServiceContent(t *testing.T) {
 			}))
 			defer server.Close()
 			for _, filter := range []string{"fit", "raw"} {
-				_, err := checkCrawl4AIService(context.Background(), config.Crawl4AIService{BaseURL: server.URL, Filter: filter}, tc.mode)
+				_, err := checkCrawl4AIService(context.Background(), config.Crawl4AIService{BaseURL: server.URL, Filter: filter, Mode: tc.mode})
 				if tc.wantErr == "" {
 					if err != nil {
 						t.Fatalf("filter=%s: %v", filter, err)

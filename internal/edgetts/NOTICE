@@ -12,5 +12,8 @@ diagnostics, bounded clock-skew retry, and protocol regression tests.
 The local copy is necessary because the Go upstream v1.0.1 still uses
 the rejected v1 handshake. Keep the client in Go; no Python runtime is needed.
 
+Local changes (2026-12-21): use the application's explicit proxy settings
+for voice lookup without modifying the process environment.
+
 See LICENSE for the GNU Lesser General Public License version 3 supplement
 and COPYING for the GNU General Public License version 3 it incorporates.

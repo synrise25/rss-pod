@@ -40,14 +40,7 @@ type llmDocument struct {
 }
 
 func (w *GenerateScriptWorker) Work(ctx context.Context, job *river.Job[GenerateScriptArgs]) error {
-	if err := startEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, "generating_script"); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts,
-			fmt.Errorf("mark episode generating script: %w", err))
-	}
-	if err := w.generate(ctx, job.Args.EpisodeID, job.ID); err != nil {
-		return finishEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.ID, job.Attempt, job.MaxAttempts, err)
-	}
-	return nil
+	return runEpisodeAttempt(ctx, w.Pool, job.Args.EpisodeID, job.JobRow, generatingScript, w.generate)
 }
 
 func (w *GenerateScriptWorker) generate(ctx context.Context, episodeID string, jobID int64) error {
@@ -168,23 +161,15 @@ func (w *GenerateScriptWorker) generate(ctx context.Context, episodeID string, j
 
 func (w *GenerateScriptWorker) loadSpeakers(ctx context.Context, episodeID string) ([]config.SpeakerConfig, error) {
 	rows, err := w.Pool.Query(ctx, `
-		SELECT speaker_id, name, role, tts_service || ':' || voice
+		SELECT speaker_id AS id, name, role, tts_service || ':' || voice AS voice
 		FROM episode_speakers WHERE episode_id = $1 ORDER BY position
 	`, episodeID)
 	if err != nil {
 		return nil, fmt.Errorf("query episode speakers: %w", err)
 	}
-	defer rows.Close()
-	var speakers []config.SpeakerConfig
-	for rows.Next() {
-		var speaker config.SpeakerConfig
-		if err := rows.Scan(&speaker.ID, &speaker.Name, &speaker.Role, &speaker.Voice); err != nil {
-			return nil, fmt.Errorf("scan episode speaker: %w", err)
-		}
-		speakers = append(speakers, speaker)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	speakers, err := pgx.CollectRows(rows, pgx.RowToStructByName[config.SpeakerConfig])
+	if err != nil {
+		return nil, fmt.Errorf("read episode speakers: %w", err)
 	}
 	if len(speakers) == 0 {
 		return nil, permanent("episode has no speakers")
@@ -200,17 +185,9 @@ func loadEpisodeDocuments(ctx context.Context, pool *pgxpool.Pool, episodeID str
 	if err != nil {
 		return nil, fmt.Errorf("query documents: %w", err)
 	}
-	defer rows.Close()
-	var documents []llmDocument
-	for rows.Next() {
-		var document llmDocument
-		if err := rows.Scan(&document.Position, &document.Title, &document.SourceURL, &document.Content); err != nil {
-			return nil, fmt.Errorf("scan document: %w", err)
-		}
-		documents = append(documents, document)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	documents, err := pgx.CollectRows(rows, pgx.RowToStructByName[llmDocument])
+	if err != nil {
+		return nil, fmt.Errorf("read documents: %w", err)
 	}
 	if len(documents) == 0 {
 		return nil, permanent("episode has no documents")

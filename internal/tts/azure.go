@@ -8,11 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/synrise25/rss-pod/internal/config"
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 const maxAzureAudioBytes = 64 << 20
@@ -162,16 +162,12 @@ func synthesizeAzureSSML(ctx context.Context, service config.TTSService, body []
 }
 
 func azureHTTPClient(proxy string, connectTimeout, receiveTimeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
-	if strings.TrimSpace(proxy) != "" {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, err
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
+	proxyURL, err := httpclient.ParseProxy(proxy)
+	if err != nil {
+		return nil, err
 	}
+	transport := httpclient.Transport(proxyURL)
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
 	return &http.Client{Transport: transport, Timeout: receiveTimeout}, nil
 }
 

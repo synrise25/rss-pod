@@ -9,18 +9,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+
+	"github.com/synrise25/rss-pod/internal/httpclient"
 )
 
 // ListVoices fetches the list of available voices from the Edge TTS service.
 func ListVoices(ctx context.Context, proxy string) ([]Voice, error) {
-	client := &http.Client{}
-	if proxy != "" {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("edgetts: invalid proxy URL: %w", err)
-		}
-		client.Transport = &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	client, err := httpclient.New(proxy, 0)
+	if err != nil {
+		return nil, fmt.Errorf("edgetts: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, voiceListURL, nil)
